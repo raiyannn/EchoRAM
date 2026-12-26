@@ -64,7 +64,8 @@ namespace EchoRAM
                 Cursor = Cursors.Hand
             };
             btnStandbyClean.FlatAppearance.BorderColor = UITheme.Border;
-            btnStandbyClean.Click += (s, e) => context.RunFlush(TrayAppContext.FlushLevel.StandbyOnly, "UI Standby");
+            btnStandbyClean.Click += (s, e) =>
+                context.RunFlush(context.IsGameActive ? TrayAppContext.FlushLevel.GameModeGentle : TrayAppContext.FlushLevel.StandbyOnly, "UI Standby");
             cardActions.Controls.Add(btnStandbyClean);
 
             btnWorkingSetClean = new Button
@@ -82,7 +83,7 @@ namespace EchoRAM
 
             lblStatusMessage = new Label
             {
-                Text = "Ready - all 5 kernel memory list commands available",
+                Text = "Ready - NT kernel memory telemetry & Zero-Stutter Game Shield active",
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Italic),
                 ForeColor = UITheme.TextSecondary,
                 AutoSize = true
@@ -93,7 +94,7 @@ namespace EchoRAM
             {
                 BackColor = Color.FromArgb(16, 20, 30)
             };
-            var lblHk = new Label
+            lblHotkeyPill = new Label
             {
                 Text = "Global Hotkey: " + context.Settings.Hotkey + "  (Press anytime to flush)",
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
@@ -101,7 +102,7 @@ namespace EchoRAM
                 Location = new Point(12, 10),
                 AutoSize = true
             };
-            hotkeyPill.Controls.Add(lblHk);
+            hotkeyPill.Controls.Add(lblHotkeyPill);
             cardActions.Controls.Add(hotkeyPill);
 
             cardActions.Resize += (s, e) =>
@@ -223,10 +224,10 @@ namespace EchoRAM
             Color statusC;
             if (context.IsGameActive)
             {
-                statusStr = string.Format("Game Shield Active [{0}]", context.ActiveGameName);
+                statusStr = string.Format("Game Shield [{0}]", context.ActiveGameName);
                 statusC = UITheme.AccentPurple;
             }
-            else if (pct >= 80)
+            else if (pct >= context.Settings.HighUsagePercent)
             {
                 statusStr = "High Memory Pressure";
                 statusC = UITheme.AccentRed;
@@ -256,7 +257,7 @@ namespace EchoRAM
 
             using (var fBold = new Font("Segoe UI", 10f, FontStyle.Bold))
             using (var bText = new SolidBrush(UITheme.TextPrimary))
-                g.DrawString("PHYSICAL RAM COMPOSITION", fBold, bText, 18, 16);
+                g.DrawString("PHYSICAL RAM COMPOSITION (NT KERNEL LISTS)", fBold, bText, 18, 16);
 
             int barX = 18;
             int barY = 46;
@@ -265,14 +266,24 @@ namespace EchoRAM
             if (barW < 100) return;
 
             double tot = mc.TotalGB > 0 ? mc.TotalGB : 16.0;
-            int wInUse = (int)((mc.InUseGB / tot) * barW);
-            int wStandby = (int)((mc.StandbyGB / tot) * barW);
-            int wFree = Math.Max(0, barW - (wInUse + wStandby));
+            int wInUse = Math.Max(0, (int)((mc.InUseGB / tot) * barW));
+            int wModified = Math.Max(0, (int)((mc.ModifiedGB / tot) * barW));
+            int wStandby = Math.Max(0, (int)((mc.StandbyGB / tot) * barW));
+            if (wInUse + wModified + wStandby > barW)
+                wStandby = Math.Max(0, barW - wInUse - wModified);
+            int wFree = Math.Max(0, barW - (wInUse + wModified + wStandby));
 
             int curX = barX;
             using (var bInUse = new SolidBrush(UITheme.MemInUse))
                 g.FillRectangle(bInUse, curX, barY, wInUse, barH);
             curX += wInUse;
+
+            if (wModified > 0)
+            {
+                using (var bMod = new SolidBrush(UITheme.MemModified))
+                    g.FillRectangle(bMod, curX, barY, wModified, barH);
+                curX += wModified;
+            }
 
             using (var bStandby = new SolidBrush(UITheme.MemStandby))
                 g.FillRectangle(bStandby, curX, barY, wStandby, barH);
@@ -285,10 +296,12 @@ namespace EchoRAM
                 g.DrawRectangle(pBar, barX, barY, barW, barH);
 
             int legY = 88;
-            int colW = barW / 3;
-            DrawLegendItem(g, barX + 5, legY, UITheme.MemInUse, string.Format("Active (In-Use): {0:F1} GB", mc.InUseGB));
-            DrawLegendItem(g, barX + colW + 5, legY, UITheme.MemStandby, string.Format("Standby Cache: {0:F1} GB", mc.StandbyGB));
-            DrawLegendItem(g, barX + (colW * 2) + 5, legY, UITheme.MemFree, string.Format("Free Available: {0:F1} GB", mc.FreeGB));
+            int colW = barW / 4;
+            DrawLegendItem(g, barX + 2, legY, UITheme.MemInUse, string.Format("In-Use: {0:F1} GB", mc.InUseGB));
+            DrawLegendItem(g, barX + colW + 2, legY, UITheme.MemModified, string.Format("Modified: {0:F2} GB", mc.ModifiedGB));
+            DrawLegendItem(g, barX + (colW * 2) + 2, legY, UITheme.MemStandby, string.Format("Standby: {0:F1} GB", mc.StandbyGB));
+            DrawLegendItem(g, barX + (colW * 3) + 2, legY, UITheme.MemFree,
+                mc.FreeGB < 1.0 ? string.Format("True Free: {0:F0} MB", mc.FreeMB) : string.Format("True Free: {0:F2} GB", mc.FreeGB));
 
             int tileY = 122;
             int histTopReserve = 104;
@@ -313,13 +326,17 @@ namespace EchoRAM
             using (var bW = new SolidBrush(UITheme.TextPrimary))
             {
                 g.DrawString("CPU LOAD", fSm, bDim, tile1.X + 14, tile1.Y + 10);
-                Color cpuC = (cpu >= 85) ? UITheme.AccentRed : UITheme.AccentGreen;
+                Color cpuC = (cpu >= context.Settings.CpuThresholdPercent) ? UITheme.AccentRed : UITheme.AccentGreen;
                 using (var bC = new SolidBrush(cpuC))
-                    g.DrawString(string.Format("{0:F0}% ({1})", cpu, cpu >= 85 ? "Heavy" : "Normal"), fV, bC, tile1.X + 14, tile1.Y + 30);
+                    g.DrawString(string.Format("{0:F0}% ({1})", cpu, cpu >= context.Settings.CpuThresholdPercent ? "Heavy" : "Normal"), fV, bC, tile1.X + 14, tile1.Y + 30);
 
-                g.DrawString("USER ACTIVITY", fSm, bDim, tile2.X + 14, tile2.Y + 10);
-                string idleStr = idle.TotalMinutes < 1 ? "Active" : string.Format("Idle ({0:F0}m)", idle.TotalMinutes);
-                g.DrawString(idleStr, fV, bW, tile2.X + 14, tile2.Y + 30);
+                g.DrawString("STANDBY GUARD", fSm, bDim, tile2.X + 14, tile2.Y + 10);
+                string guardStr = context.IsGameActive
+                    ? string.Format("Shield >= {0} MB", context.Settings.MinFreeRamMBInGame)
+                    : (idle.TotalMinutes < 1 ? "User Active" : string.Format("Idle ({0:F0}m)", idle.TotalMinutes));
+                Color guardC = context.IsGameActive ? UITheme.AccentPurple : UITheme.TextPrimary;
+                using (var bG = new SolidBrush(guardC))
+                    g.DrawString(guardStr, fV, bG, tile2.X + 14, tile2.Y + 30);
 
                 g.DrawString("SYSTEM LOAD", fSm, bDim, tile3.X + 14, tile3.Y + 10);
                 g.DrawString(string.Format("{0} procs / {1} threads", mc.ProcessCount, mc.ThreadCount), fV, bW, tile3.X + 14, tile3.Y + 30);
@@ -338,7 +355,7 @@ namespace EchoRAM
                 using (var bSec = new SolidBrush(UITheme.TextSecondary))
                 {
                     g.DrawString("RECENT FLUSH HISTORY", fH, bMuted, histRect.X + 14, histRect.Y + 8);
-                    var items = context.RecentFlushes != null ? context.RecentFlushes.ToArray() : new string[0];
+                    var items = context.GetRecentFlushesSnapshot();
                     if (items.Length == 0)
                     {
                         g.DrawString("No flushes recorded yet this session.", fRow, bSec, histRect.X + 14, histRect.Y + 28);
@@ -358,10 +375,10 @@ namespace EchoRAM
         private void DrawLegendItem(Graphics g, int x, int y, Color c, string label)
         {
             using (var bDot = new SolidBrush(c))
-                g.FillEllipse(bDot, x, y + 2, 12, 12);
-            using (var f = new Font("Segoe UI", 9.5f))
+                g.FillEllipse(bDot, x, y + 2, 11, 11);
+            using (var f = new Font("Segoe UI", 9f))
             using (var bText = new SolidBrush(UITheme.TextSecondary))
-                g.DrawString(label, f, bText, x + 18, y);
+                g.DrawString(label, f, bText, x + 15, y);
         }
     }
 }

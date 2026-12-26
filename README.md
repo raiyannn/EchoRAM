@@ -14,9 +14,12 @@ Grab the latest standalone `EchoRAM.exe` from the **[Releases](../../releases/la
 
 ## What It Does
 
-- **Kernel Memory Cleanup**: Flushes Standby List, Modified Page List, System File Cache, and Working Sets via native Windows APIs.
-- **Auto & Idle Triggers**: Automatically clears cached RAM when memory usage is high or your PC goes idle.
-- **Game Mode**: Automatically detects 60+ popular Steam/PC games plus Unreal Engine (`*-Win64-Shipping`) titles, boosts their priority, trims background apps, and leaves game and anti-cheat processes untouched.
+- **Kernel Memory Cleanup**: Queries real NT `SYSTEM_MEMORY_LIST_INFORMATION` counters (`True Free`, `Modified`, `Standby 0–7`) and flushes Standby List, Modified Page List, System File Cache, and Working Sets via native Windows APIs.
+- **Auto & Idle Triggers**: Automatically clears cached RAM when True Free RAM drops critically low or your PC goes idle.
+- **Zero-Stutter Game Shield**:
+  - **Pre-Game & Post-Load Optimization**: Performs a full cache and background cleanup on game launch, elevates CPU priority, disables Windows 11 EcoQoS/timer throttling once per game PID (avoiding repeated handle probes on kernel anti-cheats), and reclaims minimized launcher RAM 90s after launch.
+  - **Standby Starvation Guard**: Keeps True Free RAM above a safe floor (default `768 MB`) during gameplay by purging Priority-0 Standby cache with zero SSD writes and zero working-set page faults.
+  - **Anti-Thrash Protection**: Protects GPU drivers (AMD Radeon / NVIDIA / Intel), `csrss` raw input, Steam Input, and major anti-cheats (EAC, BattlEye, Vanguard, ACE, GameGuard), skips tiny `< 25 MB` OS services mid-game, and automatically backs off when background apps are already lean.
 - **Process Manager & Whitelist**: View top RAM-using apps, trim processes manually, and exclude apps like `Discord`, `Spotify`, or `obs64` from background trims.
 - **Dashboard & Themes**: Live RAM composition bar, recent flush history, Dark/Light/System theme toggle, and `Ctrl+Alt+F` global hotkey.
 - **Auto-Updates**: Checks GitHub Releases for new versions and supports 1-click self-updating.

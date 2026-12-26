@@ -34,6 +34,7 @@ namespace EchoRAM
         private Label lblModeBadge;
         private Label lblSessionStats;
         private Label lblStatusMessage;
+        private Label lblHotkeyPill;
         private Button btnHeroClean;
         private Button btnStandbyClean;
         private Button btnWorkingSetClean;
@@ -45,11 +46,14 @@ namespace EchoRAM
         private Label lblGameExplain;
         private ListBox lbGameList;
         private TextBox txtNewGame;
-        private Button btnBoostWuWa;
+        private Button btnBoostGame;
         private CheckBox chkAggressiveGameTrim;
         private CheckBox chkGamePriority;
+        private CheckBox chkSuppressGameNotifs;
         private NumericUpDown numGameHigh;
         private NumericUpDown numGameInterval;
+        private NumericUpDown numMinFreeGameMB;
+        private Font boldProcessFont;
 
         private CheckBox chkAutoStart;
         private CheckBox chkGameMode;
@@ -122,7 +126,20 @@ namespace EchoRAM
                 context.ShowNotification("Running in Background", "EchoRAM continues monitoring RAM from the tray.");
                 return;
             }
-            base.OnFormClosing(e);
+            else
+            {
+                base.OnFormClosing(e);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (uiTimer != null) { uiTimer.Stop(); uiTimer.Dispose(); uiTimer = null; }
+                if (boldProcessFont != null) { boldProcessFont.Dispose(); boldProcessFont = null; }
+            }
+            base.Dispose(disposing);
         }
 
         private void InitializeComponent()
@@ -350,6 +367,9 @@ namespace EchoRAM
             else
                 lblSessionStats.Text = string.Format("Session: {0:F0} MB freed ({1} flushes)", context.TotalReclaimedGB * 1024.0, context.TotalFlushes);
 
+            if (viewGaming != null && viewGaming.Visible)
+                UpdateGamingLiveStatus();
+
             cardGauge.Invalidate();
             cardBreakdown.Invalidate();
         }
@@ -370,8 +390,16 @@ namespace EchoRAM
             }
             btnHeroClean.Enabled = true;
 
-            lblStatusMessage.Text = string.Format("Completed: RAM dropped from {0}% to {1}% (Freed {2:F2} GB)",
-                beforeLoad, afterLoad, freedGB);
+            if (beforeLoad > afterLoad)
+            {
+                lblStatusMessage.Text = string.Format("Completed: RAM dropped from {0}% to {1}% (Reclaimed {2:F2} GB)",
+                    beforeLoad, afterLoad, freedGB);
+            }
+            else
+            {
+                lblStatusMessage.Text = string.Format("Completed: Standby cache cleared ({0:F2} GB converted to True Free RAM)",
+                    freedGB);
+            }
             lblStatusMessage.ForeColor = UITheme.AccentGreen;
         }
 

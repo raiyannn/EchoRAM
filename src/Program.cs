@@ -6,14 +6,14 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace EchoRAM
 {
     static class Program
     {
-        public const string AppVersion = "1.1.1";
+        public const string AppVersion = "1.2.0";
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
@@ -54,6 +54,7 @@ namespace EchoRAM
                         ok ? "EchoRAM has been configured to start automatically on Windows logon."
                            : "Failed to configure Windows Task Scheduler auto-start.",
                         "EchoRAM", MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                    return;
                 }
                 else if (arg == "uninstall" || arg == "remove")
                 {

@@ -8,6 +8,16 @@ namespace EchoRAM
 {
     partial class DashboardForm
     {
+        private struct ProcessSnapshotRow
+        {
+            public string Name;
+            public int Pid;
+            public long WorkingSetBytes;
+            public long PrivateBytes;
+            public bool IsActiveGame;
+            public bool IsProtected;
+        }
+
         private void InitProcessesView()
         {
             viewProcesses = new Panel { Dock = DockStyle.Fill, BackColor = UITheme.BgDark, Padding = new Padding(20) };
@@ -55,11 +65,14 @@ namespace EchoRAM
                 BorderStyle = BorderStyle.None,
                 Font = new Font("Segoe UI", 9.5f)
             };
-            lvProcesses.Columns.Add("Process Name", 280);
-            lvProcesses.Columns.Add("PID", 85);
-            lvProcesses.Columns.Add("Working Set", 140);
-            lvProcesses.Columns.Add("Private Bytes", 140);
+            lvProcesses.Columns.Add("Process Name", 240);
+            lvProcesses.Columns.Add("PID", 75);
+            lvProcesses.Columns.Add("Working Set", 125);
+            lvProcesses.Columns.Add("Private Bytes", 125);
+            lvProcesses.Columns.Add("Shield Policy", 150);
             viewProcesses.Controls.Add(lvProcesses);
+
+            boldProcessFont = new Font(lvProcesses.Font, FontStyle.Bold);
 
             var btnTrim = new Button
             {
@@ -76,8 +89,17 @@ namespace EchoRAM
                 {
                     int pid = int.Parse(lvProcesses.SelectedItems[0].SubItems[1].Text);
                     string name = lvProcesses.SelectedItems[0].Text;
+                    if (NativeMethods.IsProtectedProcess(name, context.IsGameActive ? context.Settings.GameProcessNames : null, context.Settings.ExcludedProcesses) ||
+                        (context.IsGameActive && pid == context.ActiveGamePid))
+                    {
+                        DialogResult dr = MessageBox.Show(
+                            string.Format("'{0}' is currently protected by Game Shield / System Safety.\n\nTrim its working set anyway?", name),
+                            "Protected Process", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                        if (dr != DialogResult.Yes) return;
+                    }
+
                     bool ok = NativeMethods.TrimSingleProcess(pid);
-                    MessageBox.Show(ok ? ("Trimmed working set for " + name) : "Could not trim process.",
+                    MessageBox.Show(ok ? ("Trimmed working set for " + name) : "Could not trim process (access denied by kernel/anti-cheat).",
                         "Process Trim", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     RefreshProcessList();
                 }
@@ -95,8 +117,12 @@ namespace EchoRAM
             };
             btnTrimAll.Click += (s, e) =>
             {
-                int count = NativeMethods.TrimProcessWorkingSets(context.IsGameActive ? context.ActiveGameName : null, context.Settings.ExcludedProcesses);
-                MessageBox.Show(string.Format("Trimmed working sets across {0} processes.", count),
+                int count = NativeMethods.TrimBackgroundProcesses(
+                    context.IsGameActive ? context.Settings.GameProcessNames : null,
+                    context.Settings.ExcludedProcesses,
+                    context.IsGameActive ? 25 : 5,
+                    context.ActiveGamePid);
+                MessageBox.Show(string.Format("Trimmed working sets across {0} background processes.", count),
                     "Bulk Trim", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 RefreshProcessList();
             };
@@ -117,51 +143,82 @@ namespace EchoRAM
 
         private void RefreshProcessList()
         {
-            if (!viewProcesses.Visible) return;
+            if (viewProcesses == null || !viewProcesses.Visible) return;
             try
             {
                 lvProcesses.BeginUpdate();
                 lvProcesses.Items.Clear();
 
                 string filter = (txtSearchProc != null ? txtSearchProc.Text.Trim().ToLowerInvariant() : "");
+                HashSet<string> gameSet = NativeMethods.BuildNormalizedSet(context.Settings.GameProcessNames);
+                HashSet<string> exclSet = NativeMethods.BuildNormalizedSet(context.Settings.ExcludedProcesses);
 
-                Process[] procs = Process.GetProcesses();
-                var list = new List<Process>();
-                foreach (var p in procs)
+                var rows = new List<ProcessSnapshotRow>(128);
+                Process[] procs = null;
+                try
                 {
-                    if (string.IsNullOrEmpty(filter) || p.ProcessName.ToLowerInvariant().Contains(filter))
-                        list.Add(p);
+                    procs = Process.GetProcesses();
+                    foreach (var p in procs)
+                    {
+                        try
+                        {
+                            string name = p.ProcessName;
+                            if (!string.IsNullOrEmpty(filter) && !name.ToLowerInvariant().Contains(filter))
+                                continue;
+
+                            int pid = p.Id;
+                            long ws = p.WorkingSet64;
+                            long priv = p.PrivateMemorySize64;
+                            bool isActGame = context.IsGameActive &&
+                                (pid == context.ActiveGamePid ||
+                                 (!string.IsNullOrEmpty(context.ActiveGameProcessName) &&
+                                  string.Equals(name, context.ActiveGameProcessName, StringComparison.OrdinalIgnoreCase)));
+                            bool isProt = isActGame || NativeMethods.IsProtectedProcessFast(name, gameSet, exclSet);
+
+                            rows.Add(new ProcessSnapshotRow
+                            {
+                                Name = name,
+                                Pid = pid,
+                                WorkingSetBytes = ws,
+                                PrivateBytes = priv,
+                                IsActiveGame = isActGame,
+                                IsProtected = isProt
+                            });
+                        }
+                        catch { }
+                    }
+                }
+                finally
+                {
+                    NativeMethods.DisposeProcesses(procs);
                 }
 
-                list.Sort((a, b) =>
-                {
-                    try { return b.WorkingSet64.CompareTo(a.WorkingSet64); }
-                    catch { return 0; }
-                });
+                rows.Sort((a, b) => b.WorkingSetBytes.CompareTo(a.WorkingSetBytes));
 
-                int count = Math.Min(60, list.Count);
+                int count = Math.Min(75, rows.Count);
                 for (int i = 0; i < count; i++)
                 {
-                    try
+                    var r = rows[i];
+                    double wsMB = r.WorkingSetBytes / (1024.0 * 1024.0);
+                    double privMB = r.PrivateBytes / (1024.0 * 1024.0);
+
+                    var lvi = new ListViewItem(r.Name);
+                    lvi.SubItems.Add(r.Pid.ToString());
+                    lvi.SubItems.Add(string.Format("{0:N0} MB", wsMB));
+                    lvi.SubItems.Add(string.Format("{0:N0} MB", privMB));
+                    lvi.SubItems.Add(r.IsActiveGame ? "Active Game" : (r.IsProtected ? "Protected" : "Trimmable"));
+
+                    if (r.IsActiveGame)
                     {
-                        var p = list[i];
-                        double wsMB = p.WorkingSet64 / (1024.0 * 1024.0);
-                        double privMB = p.PrivateMemorySize64 / (1024.0 * 1024.0);
-
-                        var lvi = new ListViewItem(p.ProcessName);
-                        lvi.SubItems.Add(p.Id.ToString());
-                        lvi.SubItems.Add(string.Format("{0:N0} MB", wsMB));
-                        lvi.SubItems.Add(string.Format("{0:N0} MB", privMB));
-
-                        if (context.IsGameActive && string.Equals(p.ProcessName, context.ActiveGameName.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase))
-                        {
-                            lvi.ForeColor = UITheme.AccentPurple;
-                            lvi.Font = new Font(lvProcesses.Font, FontStyle.Bold);
-                        }
-
-                        lvProcesses.Items.Add(lvi);
+                        lvi.ForeColor = UITheme.AccentPurple;
+                        if (boldProcessFont != null) lvi.Font = boldProcessFont;
                     }
-                    catch { }
+                    else if (r.IsProtected)
+                    {
+                        lvi.ForeColor = UITheme.TextSecondary;
+                    }
+
+                    lvProcesses.Items.Add(lvi);
                 }
             }
             finally

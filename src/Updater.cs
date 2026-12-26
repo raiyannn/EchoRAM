@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -15,6 +17,7 @@ namespace EchoRAM
         public bool UpdateAvailable { get; set; }
         public string LatestVersion { get; set; }
         public string DownloadUrl { get; set; }
+        public string ExpectedSha256 { get; set; }
         public string ReleasePageUrl { get; set; }
         public string Error { get; set; }
     }
@@ -83,6 +86,9 @@ namespace EchoRAM
                             result.DownloadUrl = asset.ContainsKey("browser_download_url")
                                 ? Convert.ToString(asset["browser_download_url"])
                                 : null;
+                            string digest = asset.ContainsKey("digest") ? Convert.ToString(asset["digest"]) : "";
+                            if (!string.IsNullOrEmpty(digest) && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                                result.ExpectedSha256 = digest.Substring(7).Trim();
                             break;
                         }
                     }
@@ -137,6 +143,17 @@ namespace EchoRAM
                     return false;
                 }
 
+                if (!string.IsNullOrEmpty(info.ExpectedSha256))
+                {
+                    string actualHash = ComputeSha256Hex(tempExe);
+                    if (!string.Equals(actualHash, info.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        error = "SHA-256 checksum verification failed for downloaded update.";
+                        try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+                        return false;
+                    }
+                }
+
                 // Replace locked EXE after current process exits, then relaunch
                 string cmdArgs = string.Format(
                     "/c timeout /t 2 /nobreak >nul & move /y \"{0}\" \"{1}\" >nul & start \"\" \"{1}\"",
@@ -158,6 +175,19 @@ namespace EchoRAM
                 error = ex.Message;
                 try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
                 return false;
+            }
+        }
+
+        private static string ComputeSha256Hex(string filePath)
+        {
+            using (var stream = File.OpenRead(filePath))
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(stream);
+                var sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++)
+                    sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
             }
         }
     }

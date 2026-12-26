@@ -17,6 +17,8 @@ namespace EchoRAM
         public int GameTrimIntervalMinutes { get; set; }
         public bool GamePriorityBoost { get; set; }
         public bool AggressiveBackgroundTrimInGame { get; set; }
+        public int MinFreeRamMBInGame { get; set; }
+        public bool SuppressNotificationsInGame { get; set; }
 
         public bool EnableIdleFlush { get; set; }
         public int IdleMinutesThreshold { get; set; }
@@ -43,10 +45,9 @@ namespace EchoRAM
             EnableGameMode = true;
             GameProcessNames = new string[]
             {
-                // Gacha & Anime Action RPGs
-                "Client-Win64-Shipping",     // Wuthering Waves
+                // Action RPGs & Gacha Titles
+                "Client-Win64-Shipping",
                 "Wuthering Waves",
-                "KRWebClient",
                 "PGR",                       // Punishing: Gray Raven
                 "Punishing Gray Raven",
                 "GenshinImpact",             // Genshin Impact
@@ -62,18 +63,21 @@ namespace EchoRAM
                 "VALORANT-Win64-Shipping",   // Valorant
                 "VALORANT",
                 "r5apex",                    // Apex Legends
+                "r5apex_dx12",
                 "FortniteClient-Win64-Shipping", // Fortnite
                 "TslGame",                   // PUBG: BATTLEGROUNDS
                 "Overwatch",                 // Overwatch 2
                 "RainbowSix",                // Rainbow Six Siege
                 "RainbowSix_Vulkan",
-                "cod",                       // Call of Duty
+                "cod",                       // Call of Duty (exact match only, won't match Code.exe)
                 "bf2042",                    // Battlefield 2042
                 "helldivers2",               // Helldivers 2
                 "Destiny2",                  // Destiny 2
                 "EscapeFromTarkov",          // Escape from Tarkov
                 "Discovery",                 // THE FINALS
                 "RustClient",                // Rust
+                "Marvel-Win64-Shipping",     // Marvel Rivals
+                "project8",                  // Deadlock
 
                 // MOBA & Competitive
                 "League of Legends",         // League of Legends
@@ -85,6 +89,7 @@ namespace EchoRAM
                 "Cyberpunk2077",             // Cyberpunk 2077
                 "witcher3",                  // The Witcher 3
                 "GTA5",                      // Grand Theft Auto V
+                "GTA5_Enhanced",             // GTA V Enhanced
                 "RDR2",                      // Red Dead Redemption 2
                 "bg3",                       // Baldur's Gate 3
                 "bg3_dx11",
@@ -93,6 +98,7 @@ namespace EchoRAM
                 "Starfield",                 // Starfield
                 "SkyrimSE",                  // Skyrim Special Edition
                 "Fallout4",                  // Fallout 4
+                "KingdomCome",               // Kingdom Come: Deliverance II
                 "MonsterHunterWorld",        // Monster Hunter: World
                 "MonsterHunterWilds",        // Monster Hunter Wilds
                 "MonsterHunterRise",         // Monster Hunter Rise
@@ -100,6 +106,7 @@ namespace EchoRAM
                 "PathOfExileSteam",          // Path of Exile
                 "PathOfExile",
                 "PathOfExile2Steam",         // Path of Exile 2
+                "PathOfExile_x64",
                 "Diablo IV",                 // Diablo IV
                 "Warframe.x64",              // Warframe
                 "FFXIV_dx11",                // Final Fantasy XIV
@@ -111,14 +118,15 @@ namespace EchoRAM
                 "Hades2",                    // Hades II
                 "Terraria",                  // Terraria
                 "Stardew Valley",            // Stardew Valley
-                "javaw",                     // Minecraft Java Edition
                 "Minecraft.Windows",         // Minecraft Bedrock
                 "RobloxPlayerBeta"           // Roblox
             };
-            GameHighUsagePercent = 75.0;
-            GameTrimIntervalMinutes = 2;
+            GameHighUsagePercent = 82.0;
+            GameTrimIntervalMinutes = 5;
             GamePriorityBoost = true;
             AggressiveBackgroundTrimInGame = true;
+            MinFreeRamMBInGame = 768;
+            SuppressNotificationsInGame = true;
 
             EnableIdleFlush = true;
             IdleMinutesThreshold = 5;
@@ -148,11 +156,18 @@ namespace EchoRAM
                 try
                 {
                     string json = File.ReadAllText(path);
+                    bool hasMinFree = json.IndexOf("\"MinFreeRamMBInGame\"", System.StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool hasSuppressNotif = json.IndexOf("\"SuppressNotificationsInGame\"", System.StringComparison.OrdinalIgnoreCase) >= 0;
+
                     var settings = serializer.Deserialize<AppSettings>(json);
                     if (settings != null)
                     {
-                        if (settings.GameHighUsagePercent <= 0) settings.GameHighUsagePercent = 75.0;
-                        if (settings.GameTrimIntervalMinutes <= 0) settings.GameTrimIntervalMinutes = 2;
+                        if (settings.GameHighUsagePercent <= 0) settings.GameHighUsagePercent = 82.0;
+                        if (settings.GameTrimIntervalMinutes <= 0) settings.GameTrimIntervalMinutes = 5;
+                        if (!hasMinFree || settings.MinFreeRamMBInGame < 128) settings.MinFreeRamMBInGame = 768;
+                        if (!hasSuppressNotif) settings.SuppressNotificationsInGame = true;
+                        if (settings.HighUsagePercent <= settings.MediumUsagePercent)
+                            settings.MediumUsagePercent = System.Math.Max(30.0, settings.HighUsagePercent - 15.0);
                         return settings;
                     }
                 }

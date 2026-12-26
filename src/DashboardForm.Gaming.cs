@@ -14,7 +14,7 @@ namespace EchoRAM
 
             var lblGmHeader = new Label
             {
-                Text = "GAME SHIELD OPTIMIZER",
+                Text = "ZERO-STUTTER GAME SHIELD",
                 Font = new Font("Segoe UI", 12f, FontStyle.Bold),
                 Location = new Point(20, 16),
                 AutoSize = true
@@ -45,43 +45,50 @@ namespace EchoRAM
 
             lblGameExplain = new Label
             {
-                Text = "Game Shield excludes watched games (e.g. Client-Win64-Shipping) and anti-cheat services from trimming while clearing standby cache and background process working sets.",
-                Font = new Font("Segoe UI", 9f),
+                Text = "3-Stage Intelligence: Pre-game deep clean + 90s post-load launcher sweep, zero-stutter Standby starvation guard (keeps True Free RAM healthy without SSD writes), and anti-thrash background trims (>= 25 MB) leaving games, anti-cheat services, and GPU drivers untouched.",
+                Font = new Font("Segoe UI", 8.75f),
                 ForeColor = UITheme.TextSecondary,
-                Location = new Point(16, 42),
-                Size = new Size(650, 40)
+                Location = new Point(16, 40),
+                Size = new Size(650, 44)
             };
             heroGame.Controls.Add(lblGameExplain);
 
-            btnBoostWuWa = new Button
+            btnBoostGame = new Button
             {
-                Text = "BOOST GAME MEMORY NOW",
+                Text = "SURGICAL GAME MEMORY BOOST NOW",
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 BackColor = UITheme.AccentPurple,
                 ForeColor = Color.White,
                 Cursor = Cursors.Hand
             };
-            btnBoostWuWa.FlatAppearance.BorderSize = 0;
-            btnBoostWuWa.Click += (s, e) =>
+            btnBoostGame.FlatAppearance.BorderSize = 0;
+            btnBoostGame.Click += (s, e) =>
             {
-                btnBoostWuWa.Text = "BOOSTING...";
-                btnBoostWuWa.Enabled = false;
+                btnBoostGame.Text = "OPTIMIZING FOR GAMEPLAY...";
+                btnBoostGame.Enabled = false;
                 context.RunFlush(TrayAppContext.FlushLevel.GameModeBoost, "Manual Game Boost");
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     Thread.Sleep(1500);
                     if (this.IsHandleCreated && !this.IsDisposed)
                     {
-                        this.Invoke((MethodInvoker)delegate
+                        try
                         {
-                            btnBoostWuWa.Text = "BOOST GAME MEMORY NOW";
-                            btnBoostWuWa.Enabled = true;
-                        });
+                            this.BeginInvoke((MethodInvoker)delegate
+                            {
+                                if (!this.IsDisposed)
+                                {
+                                    btnBoostGame.Text = "SURGICAL GAME MEMORY BOOST NOW";
+                                    btnBoostGame.Enabled = true;
+                                }
+                            });
+                        }
+                        catch { }
                     }
                 });
             };
-            heroGame.Controls.Add(btnBoostWuWa);
+            heroGame.Controls.Add(btnBoostGame);
             viewGaming.Controls.Add(heroGame);
 
             var cardConfig = new Panel
@@ -96,7 +103,7 @@ namespace EchoRAM
 
             var lblCfgTitle = new Label
             {
-                Text = "IN-GAME TUNING",
+                Text = "IN-GAME TUNING & ZERO-STUTTER THRESHOLDS",
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 ForeColor = UITheme.AccentCyan,
                 Location = new Point(16, 12),
@@ -104,17 +111,27 @@ namespace EchoRAM
             };
             cardConfig.Controls.Add(lblCfgTitle);
 
-            chkAggressiveGameTrim = CreateCheckBox("Aggressively trim background applications while gaming", 38);
+            chkAggressiveGameTrim = CreateCheckBox("Trim heavy background apps (>= 25 MB) at launch & high RAM", 38);
             chkAggressiveGameTrim.ForeColor = UITheme.TextPrimary;
             cardConfig.Controls.Add(chkAggressiveGameTrim);
 
-            chkGamePriority = CreateCheckBox("Elevate detected game process priority to High", 68);
+            chkGamePriority = CreateCheckBox("High CPU priority & disable Win11 EcoQoS/timer throttling", 66);
             chkGamePriority.ForeColor = UITheme.TextPrimary;
             cardConfig.Controls.Add(chkGamePriority);
 
+            chkSuppressGameNotifs = new CheckBox
+            {
+                Text = "Silence tray popups in-game",
+                Location = new Point(460, 38),
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9.5f),
+                ForeColor = UITheme.TextPrimary
+            };
+            cardConfig.Controls.Add(chkSuppressGameNotifs);
+
             var lblThresh = new Label
             {
-                Text = "In-Game RAM Flush Trigger (%):",
+                Text = "High RAM Trim (%):",
                 Location = new Point(16, 102),
                 AutoSize = true,
                 ForeColor = UITheme.TextSecondary,
@@ -122,9 +139,9 @@ namespace EchoRAM
             };
             numGameHigh = new NumericUpDown
             {
-                Location = new Point(230, 99),
-                Width = 70,
-                Minimum = 50,
+                Location = new Point(145, 99),
+                Width = 62,
+                Minimum = 60,
                 Maximum = 95,
                 BackColor = UITheme.BgDark,
                 ForeColor = UITheme.TextPrimary
@@ -132,19 +149,40 @@ namespace EchoRAM
             cardConfig.Controls.Add(lblThresh);
             cardConfig.Controls.Add(numGameHigh);
 
+            var lblMinFree = new Label
+            {
+                Text = "Min Free Standby Guard (MB):",
+                Location = new Point(222, 102),
+                AutoSize = true,
+                ForeColor = UITheme.TextSecondary,
+                Font = new Font("Segoe UI", 9f)
+            };
+            numMinFreeGameMB = new NumericUpDown
+            {
+                Location = new Point(412, 99),
+                Width = 72,
+                Minimum = 256,
+                Maximum = 4096,
+                Increment = 64,
+                BackColor = UITheme.BgDark,
+                ForeColor = UITheme.TextPrimary
+            };
+            cardConfig.Controls.Add(lblMinFree);
+            cardConfig.Controls.Add(numMinFreeGameMB);
+
             var lblInt = new Label
             {
-                Text = "Trim Interval in Game (Minutes):",
-                Location = new Point(330, 102),
+                Text = "Sweep (m):",
+                Location = new Point(498, 102),
                 AutoSize = true,
                 ForeColor = UITheme.TextSecondary,
                 Font = new Font("Segoe UI", 9f)
             };
             numGameInterval = new NumericUpDown
             {
-                Location = new Point(560, 99),
-                Width = 70,
-                Minimum = 1,
+                Location = new Point(572, 99),
+                Width = 54,
+                Minimum = 2,
                 Maximum = 30,
                 BackColor = UITheme.BgDark,
                 ForeColor = UITheme.TextPrimary
@@ -154,8 +192,8 @@ namespace EchoRAM
 
             var btnSaveGameCfg = new Button
             {
-                Text = "Save Gaming Profile",
-                Size = new Size(170, 32),
+                Text = "Save Profile",
+                Size = new Size(125, 32),
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI", 9f, FontStyle.Bold),
                 BackColor = UITheme.BgCardHover,
@@ -167,7 +205,9 @@ namespace EchoRAM
             {
                 context.Settings.AggressiveBackgroundTrimInGame = chkAggressiveGameTrim.Checked;
                 context.Settings.GamePriorityBoost = chkGamePriority.Checked;
+                context.Settings.SuppressNotificationsInGame = chkSuppressGameNotifs.Checked;
                 context.Settings.GameHighUsagePercent = (double)numGameHigh.Value;
+                context.Settings.MinFreeRamMBInGame = (int)numMinFreeGameMB.Value;
                 context.Settings.GameTrimIntervalMinutes = (int)numGameInterval.Value;
                 AppSettings.Save(context.ConfigPath, context.Settings);
                 MessageBox.Show("Gaming profile saved.", "Game Shield", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -178,7 +218,7 @@ namespace EchoRAM
 
             var lblListH = new Label
             {
-                Text = "Watched Game Executables (Protected):",
+                Text = "Watched Game Executables (Exact Match + Automatic *-Win64-Shipping UE Detection):",
                 Font = new Font("Segoe UI", 10f, FontStyle.Bold),
                 ForeColor = UITheme.TextPrimary,
                 AutoSize = true
@@ -214,11 +254,12 @@ namespace EchoRAM
             };
             btnAdd.Click += (s, e) =>
             {
-                string g = txtNewGame.Text.Trim();
+                string g = NativeMethods.NormalizeProcessName(txtNewGame.Text);
                 if (!string.IsNullOrEmpty(g))
                 {
                     var current = new List<string>(context.Settings.GameProcessNames ?? new string[0]);
-                    if (!current.Contains(g))
+                    bool exists = current.Exists(x => string.Equals(NativeMethods.NormalizeProcessName(x), g, StringComparison.OrdinalIgnoreCase));
+                    if (!exists)
                     {
                         current.Add(g);
                         context.Settings.GameProcessNames = current.ToArray();
@@ -257,14 +298,14 @@ namespace EchoRAM
             {
                 int w = viewGaming.ClientSize.Width - 40;
                 heroGame.Location = new Point(20, 48);
-                heroGame.Size = new Size(w, 140);
-                lblGameExplain.Size = new Size(w - 32, 42);
-                btnBoostWuWa.Location = new Point(16, 92);
-                btnBoostWuWa.Size = new Size(Math.Min(450, w - 32), 36);
+                heroGame.Size = new Size(w, 142);
+                lblGameExplain.Size = new Size(w - 32, 46);
+                btnBoostGame.Location = new Point(16, 94);
+                btnBoostGame.Size = new Size(Math.Min(450, w - 32), 36);
 
                 cardConfig.Location = new Point(20, heroGame.Bottom + 12);
                 cardConfig.Size = new Size(w, 145);
-                btnSaveGameCfg.Location = new Point(w - 190, 98);
+                btnSaveGameCfg.Location = new Point(w - 141, 95);
 
                 lblListH.Location = new Point(20, cardConfig.Bottom + 12);
 
@@ -286,6 +327,23 @@ namespace EchoRAM
             panelContentArea.Controls.Add(viewGaming);
         }
 
+        private void UpdateGamingLiveStatus()
+        {
+            if (lblGameHeroStatus == null) return;
+            if (context.IsGameActive)
+            {
+                var mc = NativeMethods.GetMemoryComposition();
+                lblGameHeroStatus.Text = string.Format("Status: ACTIVE [{0}] (PID {1} | True Free: {2:F0} MB | Power Unthrottled)",
+                    context.ActiveGameName, context.ActiveGamePid, mc.FreeMB);
+                lblGameHeroStatus.ForeColor = UITheme.AccentPurple;
+            }
+            else
+            {
+                lblGameHeroStatus.Text = "Status: Monitoring in Background (Ready for Watched & Unreal Engine Titles)";
+                lblGameHeroStatus.ForeColor = UITheme.AccentGreen;
+            }
+        }
+
         private void RefreshGameList()
         {
             if (lbGameList == null) return;
@@ -300,21 +358,16 @@ namespace EchoRAM
                 chkAggressiveGameTrim.Checked = context.Settings.AggressiveBackgroundTrimInGame;
             if (chkGamePriority != null)
                 chkGamePriority.Checked = context.Settings.GamePriorityBoost;
+            if (chkSuppressGameNotifs != null)
+                chkSuppressGameNotifs.Checked = context.Settings.SuppressNotificationsInGame;
             if (numGameHigh != null)
-                numGameHigh.Value = (decimal)context.Settings.GameHighUsagePercent;
+                numGameHigh.Value = Math.Max(numGameHigh.Minimum, Math.Min(numGameHigh.Maximum, (decimal)context.Settings.GameHighUsagePercent));
+            if (numMinFreeGameMB != null)
+                numMinFreeGameMB.Value = Math.Max(numMinFreeGameMB.Minimum, Math.Min(numMinFreeGameMB.Maximum, context.Settings.MinFreeRamMBInGame));
             if (numGameInterval != null)
-                numGameInterval.Value = context.Settings.GameTrimIntervalMinutes;
+                numGameInterval.Value = Math.Max(numGameInterval.Minimum, Math.Min(numGameInterval.Maximum, context.Settings.GameTrimIntervalMinutes));
 
-            if (context.IsGameActive)
-            {
-                lblGameHeroStatus.Text = string.Format("Status: ACTIVE [{0}] (Shield & High Priority Engaged)", context.ActiveGameName);
-                lblGameHeroStatus.ForeColor = UITheme.AccentPurple;
-            }
-            else
-            {
-                lblGameHeroStatus.Text = "Status: Monitoring in Background";
-                lblGameHeroStatus.ForeColor = UITheme.AccentGreen;
-            }
+            UpdateGamingLiveStatus();
         }
     }
 }

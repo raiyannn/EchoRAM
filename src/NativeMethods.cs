@@ -15,8 +15,47 @@ namespace EchoRAM
         public const int MemoryPurgeStandbyList = 4;
         public const int MemoryPurgeLowPriorityStandbyList = 5;
 
+        public const int PROCESS_QUERY_INFORMATION = 0x0400;
+        public const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        public const int PROCESS_SET_QUOTA = 0x0100;
+        public const int PROCESS_SET_INFORMATION = 0x0200;
+
         [DllImport("ntdll.dll")]
         public static extern int NtSetSystemInformation(int infoClass, ref int info, int length);
+
+        [DllImport("ntdll.dll")]
+        public static extern int NtQuerySystemInformation(
+            int SystemInformationClass,
+            out SYSTEM_MEMORY_LIST_INFORMATION SystemInformation,
+            int SystemInformationLength,
+            out int ReturnLength);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_MEMORY_LIST_INFORMATION
+        {
+            public UIntPtr ZeroPageCount;
+            public UIntPtr FreePageCount;
+            public UIntPtr ModifiedPageCount;
+            public UIntPtr ModifiedNoWritePageCount;
+            public UIntPtr BadPageCount;
+            public UIntPtr PageCountByPriority0;
+            public UIntPtr PageCountByPriority1;
+            public UIntPtr PageCountByPriority2;
+            public UIntPtr PageCountByPriority3;
+            public UIntPtr PageCountByPriority4;
+            public UIntPtr PageCountByPriority5;
+            public UIntPtr PageCountByPriority6;
+            public UIntPtr PageCountByPriority7;
+            public UIntPtr RepurposedPagesByPriority0;
+            public UIntPtr RepurposedPagesByPriority1;
+            public UIntPtr RepurposedPagesByPriority2;
+            public UIntPtr RepurposedPagesByPriority3;
+            public UIntPtr RepurposedPagesByPriority4;
+            public UIntPtr RepurposedPagesByPriority5;
+            public UIntPtr RepurposedPagesByPriority6;
+            public UIntPtr RepurposedPagesByPriority7;
+            public UIntPtr ModifiedPageCountPageFile;
+        }
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -27,6 +66,55 @@ namespace EchoRAM
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr OpenProcess(int dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetProcessInformation(
+            IntPtr hProcess,
+            int ProcessInformationClass,
+            ref PROCESS_POWER_THROTTLING_STATE ProcessInformation,
+            int ProcessInformationSize);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PROCESS_POWER_THROTTLING_STATE
+        {
+            public uint Version;
+            public uint ControlMask;
+            public uint StateMask;
+        }
+
+        private const int ProcessPowerThrottling = 4;
+        private const uint PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1;
+        private const uint PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+        private const uint PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4;
+
+        // Core Windows kernel, input, audio, compositor, GPU driver, and anti-cheat processes
+        // that must NEVER have their working sets trimmed during gameplay.
+        private static readonly HashSet<string> AlwaysProtectedProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "EchoRAM",
+            // Core Windows NT & Desktop Input / Compositor / Audio
+            "System", "Idle", "Registry", "Memory Compression", "MemCompression",
+            "smss", "csrss", "wininit", "winlogon", "services", "lsass", "LsaIso",
+            "dwm", "audiodg", "sihost", "fontdrvhost", "explorer", "ctfmon",
+            "StartMenuExperienceHost", "ShellExperienceHost", "ShellHost",
+            // Game webview helpers & Anti-Cheat Expert (ACE) services
+            "Client-Win64-Shipping", "Wuthering Waves", "KRWebClient", "ZFGameBrowser",
+            "ACE-Base", "ACE-Guard", "AntiCheatExpert", "SGuard64", "SGuard32", "SGuardSvc64", "SGuardUpdate64",
+            "HoYoKProtect",
+            // Other major PC Anti-Cheats (EAC, BattlEye, Vanguard, GameGuard, EA, PunkBuster, XIGNCODE)
+            "EasyAntiCheat", "EasyAntiCheat_EOS", "BEService", "BEDaisy",
+            "vgc", "vgk", "RiotClientServices",
+            "EAAntiCheat.GameService", "EAAntiCheat.Installer",
+            "GameMon", "GameMon64", "PnkBstrA", "PnkBstrB", "xhunter1",
+            // AMD Radeon (Adrenalin), NVIDIA GeForce, Intel Graphics & Frame/Overlay Daemons
+            "AMDRSServ", "AMDRSSrcExt", "RadeonSoftware", "atieclxx", "atiesrxx", "AMDow",
+            "NVDisplay.Container", "nvcontainer", "NVIDIA Overlay", "NVIDIA Share", "nvsphelper64",
+            "igfxEM", "igfxHK", "IntelGraphicsSoftware",
+            "RTSS", "RTSSHooksLoader64", "MSIAfterburner", "PresentMon",
+            // Steam client core (protects Steam Input controller polling & overlay IPC; steamwebhelper IS still trimmed)
+            "steam", "steamservice"
+        };
 
         public static int PurgeWorkingSets()
         {
@@ -57,93 +145,210 @@ namespace EchoRAM
             return NtSetSystemInformation(SystemMemoryListInformation, ref cmd, sizeof(int));
         }
 
+        /// <summary>
+        /// Elevates a game process to High CPU priority and disables Windows 11 EcoQoS / background timer throttling
+        /// so Alt-Tabbing or heavy scene streaming never throttles the active game.
+        /// Called once per game PID so kernel anti-cheats are not repeatedly probed.
+        /// </summary>
+        public static bool OptimizeGameProcess(int pid)
+        {
+            bool changed = false;
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc == IntPtr.Zero)
+                    hProc = OpenProcess(PROCESS_SET_INFORMATION, false, pid);
+
+                if (hProc != IntPtr.Zero)
+                {
+                    // Disable Windows 10/11 EcoQoS execution throttling + Win11 timer-resolution throttling
+                    var state = new PROCESS_POWER_THROTTLING_STATE
+                    {
+                        Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                        ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                        StateMask = 0
+                    };
+                    int sz = Marshal.SizeOf(typeof(PROCESS_POWER_THROTTLING_STATE));
+                    if (!SetProcessInformation(hProc, ProcessPowerThrottling, ref state, sz))
+                    {
+                        state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+                        SetProcessInformation(hProc, ProcessPowerThrottling, ref state, sz);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hProc != IntPtr.Zero)
+                    CloseHandle(hProc);
+            }
+
+            try
+            {
+                using (Process p = Process.GetProcessById(pid))
+                {
+                    if (p.PriorityClass != ProcessPriorityClass.High &&
+                        p.PriorityClass != ProcessPriorityClass.RealTime)
+                    {
+                        p.PriorityClass = ProcessPriorityClass.High;
+                    }
+                    changed = true;
+                }
+            }
+            catch { }
+
+            return changed;
+        }
+
+        public static string NormalizeProcessName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return string.Empty;
+            string clean = name.Trim();
+            if (clean.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                clean = clean.Substring(0, clean.Length - 4).Trim();
+            return clean;
+        }
+
+        public static HashSet<string> BuildNormalizedSet(IEnumerable<string> names)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (names == null) return set;
+            foreach (string n in names)
+            {
+                string clean = NormalizeProcessName(n);
+                if (!string.IsNullOrEmpty(clean))
+                    set.Add(clean);
+            }
+            return set;
+        }
+
         public static bool IsProtectedProcess(string processName, IEnumerable<string> gameNames, IEnumerable<string> excludedNames = null)
+        {
+            return IsProtectedProcessFast(
+                processName,
+                gameNames as HashSet<string> ?? BuildNormalizedSet(gameNames),
+                excludedNames as HashSet<string> ?? BuildNormalizedSet(excludedNames));
+        }
+
+        public static bool IsProtectedProcessFast(string processName, HashSet<string> gameSet, HashSet<string> excludedSet)
         {
             if (string.IsNullOrEmpty(processName)) return true;
 
-            if (string.Equals(processName, "EchoRAM", StringComparison.OrdinalIgnoreCase)) return true;
+            if (AlwaysProtectedProcesses.Contains(processName)) return true;
 
-            // Keep DWM and audio service untrimmed while gaming to prevent frame hitching/audio pops
-            if (string.Equals(processName, "dwm", StringComparison.OrdinalIgnoreCase)) return true;
-            if (string.Equals(processName, "audiodg", StringComparison.OrdinalIgnoreCase)) return true;
-
-            // Skip common anti-cheat processes
+            // Prefix/substring match for anti-cheat services with dynamic suffixes
             if (processName.IndexOf("anticheat", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            if (processName.IndexOf("ace_", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             if (processName.IndexOf("easyanticheat", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            if (string.Equals(processName, "ACE-Base", StringComparison.OrdinalIgnoreCase)) return true;
-            if (string.Equals(processName, "AntiCheatExpert", StringComparison.OrdinalIgnoreCase)) return true;
-            if (string.Equals(processName, "SGuard64", StringComparison.OrdinalIgnoreCase)) return true;
-            if (string.Equals(processName, "SGuard32", StringComparison.OrdinalIgnoreCase)) return true;
+            if (processName.StartsWith("ace_", StringComparison.OrdinalIgnoreCase) ||
+                processName.StartsWith("ACE-", StringComparison.OrdinalIgnoreCase) ||
+                processName.StartsWith("SGuard", StringComparison.OrdinalIgnoreCase)) return true;
 
-            // Protect Unreal Engine games automatically (*-Win64-Shipping)
-            if (processName.EndsWith("-Win64-Shipping", StringComparison.OrdinalIgnoreCase)) return true;
+            // Protect Unreal Engine games automatically (*-Win64-Shipping, *-WinGDK-Shipping)
+            if (processName.EndsWith("-Win64-Shipping", StringComparison.OrdinalIgnoreCase) ||
+                processName.EndsWith("-WinGDK-Shipping", StringComparison.OrdinalIgnoreCase)) return true;
 
-            if (excludedNames != null)
-            {
-                foreach (var ex in excludedNames)
-                {
-                    if (string.IsNullOrEmpty(ex)) continue;
-                    string clean = ex.Replace(".exe", "").Trim();
-                    if (string.Equals(processName, clean, StringComparison.OrdinalIgnoreCase)) return true;
-                }
-            }
+            if (excludedSet != null && excludedSet.Contains(processName)) return true;
 
-            if (gameNames != null)
-            {
-                foreach (var g in gameNames)
-                {
-                    if (string.IsNullOrEmpty(g)) continue;
-                    string clean = g.Replace(".exe", "").Trim();
-                    if (string.Equals(processName, clean, StringComparison.OrdinalIgnoreCase)) return true;
-                    if (clean.IndexOf(processName, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        processName.IndexOf(clean, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-                }
-            }
+            // Exact match against watched game executables (prevents "cod" from falsely protecting VS Code "Code.exe")
+            if (gameSet != null && gameSet.Contains(processName)) return true;
 
             return false;
         }
 
-        public static int TrimBackgroundProcesses(IEnumerable<string> gameNames, IEnumerable<string> excludedNames = null)
+        /// <summary>
+        /// Trims background process working sets safely while skipping protected system/driver/anti-cheat/game processes,
+        /// optionally ignoring tiny services (&lt; minWorkingSetMB) to prevent page-fault storms during active gameplay.
+        /// Properly disposes every Process object to avoid Win32 kernel handle leaks.
+        /// </summary>
+        public static int TrimBackgroundProcesses(
+            IEnumerable<string> gameNames,
+            IEnumerable<string> excludedNames = null,
+            int minWorkingSetMB = 0,
+            int extraProtectedPid = 0)
         {
             int count = 0;
-            Process[] procs = Process.GetProcesses();
-            foreach (Process p in procs)
-            {
-                try
-                {
-                    if (p.Id <= 4) continue;
-                    if (IsProtectedProcess(p.ProcessName, gameNames, excludedNames)) continue;
+            long minBytes = (long)Math.Max(0, minWorkingSetMB) * 1024L * 1024L;
+            HashSet<string> gameSet = gameNames as HashSet<string> ?? BuildNormalizedSet(gameNames);
+            HashSet<string> exclSet = excludedNames as HashSet<string> ?? BuildNormalizedSet(excludedNames);
 
-                    IntPtr hProc = OpenProcess(0x0100 | 0x0400, false, p.Id);
-                    if (hProc != IntPtr.Zero)
+            Process[] procs = null;
+            try
+            {
+                procs = Process.GetProcesses();
+                foreach (Process p in procs)
+                {
+                    try
                     {
-                        if (EmptyWorkingSet(hProc) != 0) count++;
-                        CloseHandle(hProc);
+                        int pid = p.Id;
+                        if (pid <= 4 || pid == extraProtectedPid) continue;
+                        if (minBytes > 0 && p.WorkingSet64 < minBytes) continue;
+                        if (IsProtectedProcessFast(p.ProcessName, gameSet, exclSet)) continue;
+
+                        IntPtr hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                        if (hProc == IntPtr.Zero)
+                            hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, false, pid);
+
+                        if (hProc != IntPtr.Zero)
+                        {
+                            try
+                            {
+                                if (EmptyWorkingSet(hProc) != 0) count++;
+                            }
+                            finally
+                            {
+                                CloseHandle(hProc);
+                            }
+                        }
                     }
+                    catch { }
                 }
-                catch { }
+            }
+            catch { }
+            finally
+            {
+                DisposeProcesses(procs);
             }
             return count;
+        }
+
+        public static void DisposeProcesses(Process[] procs)
+        {
+            if (procs == null) return;
+            foreach (Process p in procs)
+            {
+                if (p != null)
+                {
+                    try { p.Dispose(); } catch { }
+                }
+            }
         }
 
         public static int TrimProcessWorkingSets(string excludeProcessName, IEnumerable<string> excludedNames = null)
         {
             var list = new List<string>();
             if (!string.IsNullOrEmpty(excludeProcessName)) list.Add(excludeProcessName);
-            return TrimBackgroundProcesses(list, excludedNames);
+            return TrimBackgroundProcesses(list, excludedNames, 5);
         }
 
         public static bool TrimSingleProcess(int pid)
         {
             try
             {
-                IntPtr hProc = OpenProcess(0x0100 | 0x0400, false, pid);
+                IntPtr hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc == IntPtr.Zero)
+                    hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, false, pid);
+
                 if (hProc != IntPtr.Zero)
                 {
-                    bool ok = EmptyWorkingSet(hProc) != 0;
-                    CloseHandle(hProc);
-                    return ok;
+                    try
+                    {
+                        return EmptyWorkingSet(hProc) != 0;
+                    }
+                    finally
+                    {
+                        CloseHandle(hProc);
+                    }
                 }
             }
             catch { }
@@ -273,11 +478,15 @@ namespace EchoRAM
             public double TotalGB;
             public double InUseGB;
             public double StandbyGB;
+            public double LowPriorityStandbyGB;
             public double FreeGB;
             public double ModifiedGB;
+            public double FreeMB;
+            public double StandbyMB;
             public double RamPercent;
             public int ProcessCount;
             public int ThreadCount;
+            public bool ExactKernelLists;
         }
 
         public static MemoryComposition GetMemoryComposition()
@@ -285,16 +494,14 @@ namespace EchoRAM
             var mc = new MemoryComposition();
             var pi = new PERFORMANCE_INFORMATION();
             pi.cb = Marshal.SizeOf(typeof(PERFORMANCE_INFORMATION));
-            if (GetPerformanceInfo(out pi, pi.cb))
+            bool hasPi = GetPerformanceInfo(out pi, pi.cb);
+
+            long pageSize = hasPi ? pi.PageSize.ToInt64() : 4096L;
+            if (pageSize <= 0) pageSize = 4096L;
+
+            if (hasPi)
             {
-                long pageSize = pi.PageSize.ToInt64();
                 mc.TotalGB = (pi.PhysicalTotal.ToInt64() * pageSize) / (1024.0 * 1024 * 1024);
-                double availGB = (pi.PhysicalAvailable.ToInt64() * pageSize) / (1024.0 * 1024 * 1024);
-                mc.StandbyGB = (pi.SystemCache.ToInt64() * pageSize) / (1024.0 * 1024 * 1024);
-                mc.InUseGB = Math.Max(0.0, mc.TotalGB - availGB);
-                mc.FreeGB = Math.Max(0.0, availGB - mc.StandbyGB);
-                mc.ModifiedGB = Math.Max(0.0, mc.InUseGB * 0.04);
-                mc.RamPercent = mc.TotalGB > 0 ? (mc.InUseGB / mc.TotalGB) * 100.0 : 0.0;
                 mc.ProcessCount = pi.ProcessCount;
                 mc.ThreadCount = pi.ThreadCount;
             }
@@ -302,10 +509,71 @@ namespace EchoRAM
             {
                 var mem = GetMemoryInfo();
                 mc.TotalGB = mem.ullTotalPhys / (1024.0 * 1024 * 1024);
+            }
+
+            // Query exact Windows NT kernel memory lists (Zeroed, Free, Modified, Standby 0..7) like RAMMap / ISLC
+            SYSTEM_MEMORY_LIST_INFORMATION mli;
+            int retLen;
+            int structSize = Marshal.SizeOf(typeof(SYSTEM_MEMORY_LIST_INFORMATION));
+            int status = NtQuerySystemInformation(SystemMemoryListInformation, out mli, structSize, out retLen);
+            if (status != 0 && structSize > 8)
+            {
+                // Fallback for older Windows builds without ModifiedPageCountPageFile
+                status = NtQuerySystemInformation(SystemMemoryListInformation, out mli, structSize - IntPtr.Size, out retLen);
+            }
+
+            if (status == 0)
+            {
+                ulong freePages = mli.ZeroPageCount.ToUInt64() + mli.FreePageCount.ToUInt64();
+                ulong modPages = mli.ModifiedPageCount.ToUInt64() + mli.ModifiedNoWritePageCount.ToUInt64();
+                ulong prio0Pages = mli.PageCountByPriority0.ToUInt64();
+                ulong standbyPages = prio0Pages
+                    + mli.PageCountByPriority1.ToUInt64()
+                    + mli.PageCountByPriority2.ToUInt64()
+                    + mli.PageCountByPriority3.ToUInt64()
+                    + mli.PageCountByPriority4.ToUInt64()
+                    + mli.PageCountByPriority5.ToUInt64()
+                    + mli.PageCountByPriority6.ToUInt64()
+                    + mli.PageCountByPriority7.ToUInt64();
+
+                double bytesToGB = 1.0 / (1024.0 * 1024.0 * 1024.0);
+                double bytesToMB = 1.0 / (1024.0 * 1024.0);
+
+                mc.FreeGB = (freePages * (ulong)pageSize) * bytesToGB;
+                mc.FreeMB = (freePages * (ulong)pageSize) * bytesToMB;
+                mc.ModifiedGB = (modPages * (ulong)pageSize) * bytesToGB;
+                mc.StandbyGB = (standbyPages * (ulong)pageSize) * bytesToGB;
+                mc.StandbyMB = (standbyPages * (ulong)pageSize) * bytesToMB;
+                mc.LowPriorityStandbyGB = (prio0Pages * (ulong)pageSize) * bytesToGB;
+
+                double availGB = mc.FreeGB + mc.StandbyGB;
+                mc.InUseGB = Math.Max(0.0, mc.TotalGB - availGB - mc.ModifiedGB);
+                mc.RamPercent = mc.TotalGB > 0 ? ((mc.TotalGB - availGB) / mc.TotalGB) * 100.0 : 0.0;
+                mc.ExactKernelLists = true;
+                return mc;
+            }
+
+            if (hasPi)
+            {
+                double availGB = (pi.PhysicalAvailable.ToInt64() * pageSize) / (1024.0 * 1024 * 1024);
+                double cacheGB = (pi.SystemCache.ToInt64() * pageSize) / (1024.0 * 1024 * 1024);
+                mc.StandbyGB = Math.Min(availGB, cacheGB);
+                mc.StandbyMB = mc.StandbyGB * 1024.0;
+                mc.InUseGB = Math.Max(0.0, mc.TotalGB - availGB);
+                mc.FreeGB = Math.Max(0.0, availGB - mc.StandbyGB);
+                mc.FreeMB = mc.FreeGB * 1024.0;
+                mc.ModifiedGB = 0.0;
+                mc.RamPercent = mc.TotalGB > 0 ? (mc.InUseGB / mc.TotalGB) * 100.0 : 0.0;
+            }
+            else
+            {
+                var mem = GetMemoryInfo();
                 double avail = mem.ullAvailPhys / (1024.0 * 1024 * 1024);
                 mc.InUseGB = Math.Max(0.0, mc.TotalGB - avail);
-                mc.StandbyGB = avail * 0.4;
-                mc.FreeGB = avail * 0.6;
+                mc.StandbyGB = avail * 0.5;
+                mc.StandbyMB = mc.StandbyGB * 1024.0;
+                mc.FreeGB = avail * 0.5;
+                mc.FreeMB = mc.FreeGB * 1024.0;
                 mc.RamPercent = mem.dwMemoryLoad;
             }
             return mc;
@@ -327,7 +595,7 @@ namespace EchoRAM
             lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
             if (GetLastInputInfo(ref lii))
             {
-                uint elapsed = (uint)Environment.TickCount - lii.dwTime;
+                uint elapsed = unchecked((uint)Environment.TickCount - lii.dwTime);
                 return TimeSpan.FromMilliseconds(elapsed);
             }
             return TimeSpan.Zero;

@@ -155,8 +155,14 @@ namespace EchoRAM
 
             context.Settings.HighUsagePercent = (double)numHighUsage.Value;
             context.Settings.MediumUsagePercent = (double)numMediumUsage.Value;
+            if (context.Settings.MediumUsagePercent >= context.Settings.HighUsagePercent)
+            {
+                context.Settings.MediumUsagePercent = Math.Max(30.0, context.Settings.HighUsagePercent - 10.0);
+                numMediumUsage.Value = (decimal)context.Settings.MediumUsagePercent;
+            }
             context.Settings.IdleMinutesThreshold = (int)numIdleMinutes.Value;
             context.Settings.Hotkey = txtHotkey.Text.Trim();
+            context.Settings.EnableGlobalHotkey = !string.IsNullOrEmpty(context.Settings.Hotkey);
 
             context.Settings.ThemeMode = cmbTheme.SelectedItem != null ? cmbTheme.SelectedItem.ToString() : "Dark";
             var exclList = new System.Collections.Generic.List<string>();
@@ -169,6 +175,12 @@ namespace EchoRAM
 
             AppSettings.Save(context.ConfigPath, context.Settings);
             context.SetupHotkey();
+            if (lblHotkeyPill != null)
+            {
+                lblHotkeyPill.Text = context.Settings.EnableGlobalHotkey
+                    ? ("Global Hotkey: " + context.Settings.Hotkey + "  (Press anytime to flush)")
+                    : "Global Hotkey: Disabled";
+            }
 
             UITheme.ApplyTheme(context.Settings.ThemeMode);
             ApplyThemeToUI();

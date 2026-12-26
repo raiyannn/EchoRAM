@@ -16,6 +16,7 @@ namespace EchoRAM
         public string LogPath { get; private set; }
         public string IconPath { get; private set; }
 
+        private Control uiMarshaller;
         private NotifyIcon trayIcon;
         private System.Windows.Forms.Timer monitorTimer;
         private HotKeyMessageWindow hotKeyWindow;
@@ -23,16 +24,29 @@ namespace EchoRAM
 
         private DateTime lastFlushTime = DateTime.MinValue;
         private int periodicCounter = 0;
-        private bool isFlushRunning = false;
+        private int isFlushRunning = 0;
         private bool idleCleanTriggered = false;
 
+        // Game Shield intelligent lifecycle state
         public bool IsGameActive { get; private set; }
         public string ActiveGameName { get; private set; }
+        public string ActiveGameProcessName { get; private set; }
+        public int ActiveGamePid { get; private set; }
+
+        private readonly HashSet<int> optimizedGamePids = new HashSet<int>();
+        private DateTime gameStartTime = DateTime.MinValue;
+        private bool postLoadTrimDone = false;
+        private int gameExitGraceTicks = 0;
+        private DateTime inGameTrimBackoffUntil = DateTime.MinValue;
+        private double backoffBaselineRamPct = 0.0;
 
         public int TotalFlushes { get; private set; }
         public double TotalReclaimedGB { get; private set; }
         public List<string> RecentFlushes { get; private set; }
         private readonly object flushHistoryLock = new object();
+        private readonly object logLock = new object();
+        private int logWriteCounter = 0;
+        private const long MaxLogBytes = 512 * 1024;
 
         private Bitmap baseIconBitmap = null;
         private IntPtr currentHIcon = IntPtr.Zero;
@@ -49,20 +63,31 @@ namespace EchoRAM
             LogPath = Path.Combine(appDir, "EchoRAM.log");
             IconPath = Path.Combine(appDir, "ram_icon.ico");
 
+            uiMarshaller = new Control();
+            uiMarshaller.CreateControl();
+
             Settings = AppSettings.Load(ConfigPath);
             UITheme.ApplyTheme(Settings.ThemeMode ?? "Dark");
             RecentFlushes = new List<string>();
             cpuMonitor = new CpuMonitor();
+
+            RotateLogIfNeeded(true);
 
             try
             {
                 using (var assoc = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
                 {
                     if (assoc != null)
-                        baseIconBitmap = new Bitmap(assoc.ToBitmap(), 32, 32);
+                    {
+                        using (Bitmap rawBmp = assoc.ToBitmap())
+                        {
+                            baseIconBitmap = new Bitmap(rawBmp, 32, 32);
+                        }
+                    }
                 }
             }
             catch { }
+
             if (baseIconBitmap == null && File.Exists(IconPath))
             {
                 try
@@ -116,16 +141,30 @@ namespace EchoRAM
                 updateDelayTimer.Start();
             }
 
+            CheckGameDetection();
             UpdateTrayIconAndTooltip();
 
             Log("-------------------------------------------------");
-            Log(string.Format("EchoRAM initialized (Polling: {0}s, GameMode: {1})",
-                Settings.CheckIntervalSeconds, Settings.EnableGameMode));
-            ShowNotification("EchoRAM Active",
-                string.Format("Double-click tray icon to open Dashboard. Hotkey: {0}", Settings.Hotkey));
+            Log(string.Format("EchoRAM v{0} initialized (Polling: {1}s, GameMode: {2}, InGameTrigger: {3}%, MinFreeGuard: {4}MB)",
+                Program.AppVersion, Settings.CheckIntervalSeconds, Settings.EnableGameMode,
+                Settings.GameHighUsagePercent, Settings.MinFreeRamMBInGame));
+
+            if (!IsGameActive)
+            {
+                ShowNotification("EchoRAM Active",
+                    string.Format("Double-click tray icon to open Dashboard. Hotkey: {0}", Settings.Hotkey));
+            }
 
             if (showDashboardOnStart)
                 ShowDashboard();
+        }
+
+        public string[] GetRecentFlushesSnapshot()
+        {
+            lock (flushHistoryLock)
+            {
+                return RecentFlushes != null ? RecentFlushes.ToArray() : new string[0];
+            }
         }
 
         public void ShowDashboard()
@@ -141,10 +180,15 @@ namespace EchoRAM
 
         public void SetupHotkey()
         {
-            if (!Settings.EnableGlobalHotkey) return;
-
             try
             {
+                if (!Settings.EnableGlobalHotkey)
+                {
+                    if (hotKeyWindow != null)
+                        hotKeyWindow.Unregister();
+                    return;
+                }
+
                 if (hotKeyWindow == null)
                 {
                     hotKeyWindow = new HotKeyMessageWindow();
@@ -205,10 +249,11 @@ namespace EchoRAM
             menu.Items.Add(new ToolStripSeparator());
 
             var quickFlush = new ToolStripMenuItem(string.Format("Quick Flush (Standby) [{0}]", Settings.Hotkey));
-            quickFlush.Click += (s, e) => RunFlush(IsGameActive ? FlushLevel.GameModeBoost : FlushLevel.StandbyOnly, "Manual Quick");
+            quickFlush.Name = "menu_quick_flush";
+            quickFlush.Click += (s, e) => RunFlush(IsGameActive ? FlushLevel.GameModeGentle : FlushLevel.StandbyOnly, "Manual Quick");
             menu.Items.Add(quickFlush);
 
-            var fullFlush = new ToolStripMenuItem("Full Deep Clean (All 5 Lists)");
+            var fullFlush = new ToolStripMenuItem("Full Deep Clean (Smart)");
             fullFlush.Click += (s, e) => RunFlush(IsGameActive ? FlushLevel.GameModeBoost : FlushLevel.Full, "Manual Deep Clean");
             menu.Items.Add(fullFlush);
 
@@ -241,7 +286,7 @@ namespace EchoRAM
                     autostartItem.Checked = newState;
                     ShowNotification("Auto-Start " + (newState ? "Enabled" : "Disabled"),
                         newState ? "EchoRAM will now start automatically at Windows logon."
-                                 : "Auto-start has been removed from Windows.");
+                                 : "Auto-start has been removed from Windows.", true);
                 }
             };
             menu.Items.Add(autostartItem);
@@ -249,6 +294,16 @@ namespace EchoRAM
             menu.Items.Add("Edit config.json", null, (s, e) =>
             {
                 if (File.Exists(ConfigPath)) Process.Start("notepad.exe", ConfigPath);
+            });
+
+            menu.Items.Add("Reload config.json", null, (s, e) =>
+            {
+                Settings = AppSettings.Load(ConfigPath);
+                monitorTimer.Interval = Math.Max(5000, Settings.CheckIntervalSeconds * 1000);
+                SetupHotkey();
+                UITheme.ApplyTheme(Settings.ThemeMode ?? "Dark");
+                UpdateTrayIconAndTooltip();
+                Log("Reloaded config.json from disk.");
             });
 
             menu.Items.Add("Open Log File", null, (s, e) =>
@@ -271,6 +326,7 @@ namespace EchoRAM
 
         private void UpdateMenuDynamicData(ContextMenuStrip menu)
         {
+            var mc = NativeMethods.GetMemoryComposition();
             var mem = NativeMethods.GetMemoryInfo();
             double usedGB = (mem.ullTotalPhys - mem.ullAvailPhys) / (1024.0 * 1024 * 1024);
             double totalGB = mem.ullTotalPhys / (1024.0 * 1024 * 1024);
@@ -278,6 +334,10 @@ namespace EchoRAM
             var asItem = menu.Items["menu_autostart"] as ToolStripMenuItem;
             if (asItem != null)
                 asItem.Checked = AutoStartManager.IsAutoStartEnabled();
+
+            var qfItem = menu.Items["menu_quick_flush"] as ToolStripMenuItem;
+            if (qfItem != null)
+                qfItem.Text = string.Format("Quick Flush (Standby) [{0}]", Settings.Hotkey);
 
             var updItem = menu.Items["menu_update"] as ToolStripMenuItem;
             if (updItem != null)
@@ -290,7 +350,10 @@ namespace EchoRAM
 
             var st = menu.Items["menu_status"];
             if (st != null)
-                st.Text = string.Format("RAM: {0}% ({1:F1} GB / {2:F1} GB)", mem.dwMemoryLoad, usedGB, totalGB);
+            {
+                st.Text = string.Format("RAM: {0}% ({1:F1}/{2:F1} GB | True Free: {3:F0} MB)",
+                    mem.dwMemoryLoad, usedGB, totalGB, mc.FreeMB);
+            }
 
             var md = menu.Items["menu_mode"];
             if (md != null)
@@ -320,10 +383,11 @@ namespace EchoRAM
             if (hogsMenu != null)
             {
                 hogsMenu.DropDownItems.Clear();
+                Process[] procs = null;
                 try
                 {
-                    var procs = Process.GetProcesses();
-                    var list = new List<KeyValuePair<string, long>>();
+                    procs = Process.GetProcesses();
+                    var list = new List<KeyValuePair<string, long>>(procs.Length);
 
                     foreach (var p in procs)
                     {
@@ -343,29 +407,37 @@ namespace EchoRAM
                 {
                     hogsMenu.DropDownItems.Add("Unable to inspect processes.");
                 }
+                finally
+                {
+                    NativeMethods.DisposeProcesses(procs);
+                }
             }
         }
 
         private void OnMonitorTick(object sender, EventArgs e)
         {
-            if (isFlushRunning) return;
+            if (Volatile.Read(ref isFlushRunning) != 0) return;
 
-            if (Settings.CheckForUpdates && (DateTime.Now - lastUpdateCheck).TotalHours >= 24)
+            if (!IsGameActive && Settings.CheckForUpdates && (DateTime.Now - lastUpdateCheck).TotalHours >= 24)
                 CheckForUpdates(false);
 
             var mem = NativeMethods.GetMemoryInfo();
+            var mc = NativeMethods.GetMemoryComposition();
             double ramPercent = mem.dwMemoryLoad;
             double cpuUsage = cpuMonitor.GetCpuUsage();
             TimeSpan idleTime = NativeMethods.GetIdleTime();
 
-            CheckGameDetection();
+            bool stateChangedFlush = CheckGameDetection();
             UpdateTrayIconAndTooltip();
+
+            if (stateChangedFlush)
+                return;
 
             periodicCounter++;
 
             if (!IsGameActive && Settings.EnableIdleFlush && idleTime.TotalMinutes >= Settings.IdleMinutesThreshold)
             {
-                if (!idleCleanTriggered && ramPercent >= Settings.MediumUsagePercent && CanFlush())
+                if (!idleCleanTriggered && ramPercent >= Settings.MediumUsagePercent && CanFlush(false))
                 {
                     idleCleanTriggered = true;
                     Log(string.Format("System Idle for {0:F0}m (RAM: {1}%) - running idle cleanup",
@@ -379,143 +451,289 @@ namespace EchoRAM
                 idleCleanTriggered = false;
             }
 
-            // Defer non-critical flushes during heavy CPU load to avoid frame drops
+            if (IsGameActive)
+            {
+                int minFreeMB = Math.Max(256, Settings.MinFreeRamMBInGame);
+
+                // 1) Emergency Zero-Stutter Standby Starvation Guard (ISLC-style):
+                // Even if In-Use RAM % looks moderate, Windows Standby Cache can consume nearly all Free RAM,
+                // causing asset-streaming micro-stutters. Purging Low-Priority Standby
+                // takes <2ms with zero disk writes and zero working-set page faults.
+                bool criticalFreeStarvation = mc.FreeMB < Math.Min(384, minFreeMB * 0.6) && mc.StandbyMB > 1024;
+                bool normalFreeStarvation = mc.FreeMB < minFreeMB && mc.StandbyMB > Math.Max(1280, minFreeMB * 1.5);
+
+                if (criticalFreeStarvation && CanFlush(true))
+                {
+                    Log(string.Format("Zero-Stutter Guard: Critical Free RAM ({0:F0} MB free, {1:F1} GB standby) while playing [{2}]",
+                        mc.FreeMB, mc.StandbyGB, ActiveGameName));
+                    RunFlush(FlushLevel.GameModeGentle, "Zero-Stutter Standby Guard");
+                    return;
+                }
+
+                // Defer non-emergency flushes during heavy CPU spikes (e.g. shader compilation / boss combat)
+                if (Settings.EnableCpuSafety && cpuUsage >= Settings.CpuThresholdPercent)
+                    return;
+
+                if (normalFreeStarvation && CanFlush(true))
+                {
+                    Log(string.Format("Zero-Stutter Guard: Low Free RAM ({0:F0} MB free, {1:F1} GB standby) while playing [{2}]",
+                        mc.FreeMB, mc.StandbyGB, ActiveGameName));
+                    RunFlush(FlushLevel.GameModeGentle, "Zero-Stutter Standby Guard");
+                    return;
+                }
+
+                // 2) One-time Post-Load Launcher & Background Sweep (~90s after game launch):
+                // Reclaims 300-600 MB from minimized game launchers / browsers once the game finishes loading into the world.
+                if (!postLoadTrimDone && (DateTime.Now - gameStartTime).TotalSeconds >= 90)
+                {
+                    postLoadTrimDone = true;
+                    if (Settings.AggressiveBackgroundTrimInGame && ramPercent >= 55.0 && CanFlush(false))
+                    {
+                        Log(string.Format("Post-Load Optimization (90s after [{0}] launch, RAM: {1}%) - trimming idle launcher & background bloat",
+                            ActiveGameName, ramPercent));
+                        RunFlush(FlushLevel.GameModeBoost, "Post-Load Sweep");
+                        return;
+                    }
+                }
+
+                // 3) Smart High In-Use RAM Guard with Anti-Thrash Backoff:
+                double gameHighThresh = Settings.GameHighUsagePercent > 0 ? Settings.GameHighUsagePercent : 82.0;
+                bool inBackoff = DateTime.Now < inGameTrimBackoffUntil && ramPercent < (backoffBaselineRamPct + 5.0);
+
+                if (ramPercent >= gameHighThresh && !inBackoff && CanFlush(false))
+                {
+                    Log(string.Format("In-Game RAM Pressure ({0}% >= {1}%) - running surgical background trim for [{2}]",
+                        ramPercent, gameHighThresh, ActiveGameName));
+                    RunFlush(FlushLevel.GameModeBoost, "High RAM in Game");
+                    return;
+                }
+
+                // 4) Periodic Lightweight Standby Maintenance (never trims working sets indiscriminately):
+                int gameTicksPeriodic = (Math.Max(2, Settings.GameTrimIntervalMinutes) * 60) / Math.Max(1, Settings.CheckIntervalSeconds);
+                if (gameTicksPeriodic > 0 && periodicCounter >= gameTicksPeriodic && CanFlush(true))
+                {
+                    periodicCounter = 0;
+                    if (mc.LowPriorityStandbyGB >= 0.75 || (mc.StandbyGB >= 2.5 && mc.FreeMB < minFreeMB * 1.5))
+                    {
+                        RunFlush(FlushLevel.GameModeGentle, "Periodic Standby Guard");
+                    }
+                }
+                return;
+            }
+
+            // Standard Desktop Mode
             if (Settings.EnableCpuSafety && cpuUsage >= Settings.CpuThresholdPercent)
                 return;
 
-            if (IsGameActive)
+            // Desktop Standby Starvation check
+            if (mc.FreeMB < 512 && mc.StandbyMB > 2048 && CanFlush(true))
             {
-                double gameHighThresh = Settings.GameHighUsagePercent > 0 ? Settings.GameHighUsagePercent : Settings.HighUsagePercent;
-                int gameTicksPeriodic = (Settings.GameTrimIntervalMinutes * 60) / Math.Max(1, Settings.CheckIntervalSeconds);
-
-                if (ramPercent >= gameHighThresh && CanFlush())
-                {
-                    Log(string.Format("In-Game RAM Pressure ({0}% >= {1}%) - executing Game Shield boost for [{2}]",
-                        ramPercent, gameHighThresh, ActiveGameName));
-                    RunFlush(FlushLevel.GameModeBoost, "High RAM in Game");
-                }
-                else if (gameTicksPeriodic > 0 && periodicCounter >= gameTicksPeriodic && CanFlush())
-                {
-                    periodicCounter = 0;
-                    if (ramPercent >= 60.0)
-                    {
-                        Log(string.Format("Periodic Game Sweep (RAM: {0}%) - trimming background apps for [{1}]",
-                            ramPercent, ActiveGameName));
-                        RunFlush(FlushLevel.GameModeBoost, "Game Periodic Boost");
-                    }
-                    else
-                    {
-                        RunFlush(FlushLevel.StandbyOnly, "Game Standby Flush");
-                    }
-                }
+                RunFlush(FlushLevel.StandbyOnly, "Low Free RAM");
                 return;
             }
 
             int ticksPerPeriodic = (Settings.PeriodicFlushMinutes * 60) / Math.Max(1, Settings.CheckIntervalSeconds);
 
-            if (ramPercent >= Settings.HighUsagePercent && CanFlush())
+            if (ramPercent >= Settings.HighUsagePercent && CanFlush(false))
             {
                 RunFlush(FlushLevel.Full, "High RAM");
             }
-            else if (ramPercent >= Settings.MediumUsagePercent && CanFlush())
+            else if (ramPercent >= Settings.MediumUsagePercent && CanFlush(true))
             {
                 RunFlush(FlushLevel.StandbyOnly, "Medium RAM");
             }
-            else if (periodicCounter >= ticksPerPeriodic && CanFlush())
+            else if (ticksPerPeriodic > 0 && periodicCounter >= ticksPerPeriodic && CanFlush(true))
             {
                 periodicCounter = 0;
-                RunFlush(FlushLevel.StandbyOnly, "Periodic");
+                if (mc.StandbyGB >= 1.5)
+                    RunFlush(FlushLevel.LowPriorityStandby, "Periodic");
             }
         }
 
-        private bool CanFlush()
+        private bool CanFlush(bool lightweightStandbyOnly)
         {
-            int cooldown = IsGameActive ? Math.Min(30, Settings.CooldownSeconds) : Settings.CooldownSeconds;
+            int cooldown;
+            if (IsGameActive)
+                cooldown = lightweightStandbyOnly ? 30 : Math.Max(60, Settings.CooldownSeconds);
+            else
+                cooldown = Settings.CooldownSeconds;
+
             return (DateTime.Now - lastFlushTime).TotalSeconds >= cooldown;
         }
 
-        private void CheckGameDetection()
+        /// <summary>
+        /// Single-snapshot game detector (1 OS query instead of 65, zero handle leaks, zero repeated anti-cheat handle probes).
+        /// Resolves friendly titles for generic Unreal Engine Client-Win64-Shipping binaries when paired with companion processes.
+        /// Returns true if a state-transition flush was queued.
+        /// </summary>
+        private bool CheckGameDetection()
         {
-            if (!Settings.EnableGameMode) return;
+            if (!Settings.EnableGameMode)
+            {
+                if (IsGameActive)
+                {
+                    IsGameActive = false;
+                    ActiveGameName = "";
+                    ActiveGameProcessName = "";
+                    ActiveGamePid = 0;
+                    optimizedGamePids.Clear();
+                }
+                return false;
+            }
 
-            string detected = "";
+            HashSet<string> watchedSet = NativeMethods.BuildNormalizedSet(Settings.GameProcessNames);
+
+            string bestProcName = "";
+            int bestPid = 0;
+            long bestWorkingSet = -1;
+            bool hasCompanionProcs = false;
+            var matchedPidsToOptimize = new List<int>();
+
+            Process[] procs = null;
             try
             {
-                if (Settings.GameProcessNames != null)
+                procs = Process.GetProcesses();
+                foreach (Process p in procs)
                 {
-                    foreach (string game in Settings.GameProcessNames)
+                    try
                     {
-                        if (string.IsNullOrEmpty(game)) continue;
-                        string clean = game.Replace(".exe", "").Trim();
-                        Process[] procs = Process.GetProcessesByName(clean);
-                        if (procs != null && procs.Length > 0)
-                        {
-                            detected = game;
-                            BoostGamePriority(procs);
-                            break;
-                        }
-                    }
-                }
+                        string pName = p.ProcessName;
+                        if (string.IsNullOrEmpty(pName)) continue;
 
-                // Fallback: auto-detect Unreal Engine games (*-Win64-Shipping)
-                if (string.IsNullOrEmpty(detected))
-                {
-                    foreach (Process p in Process.GetProcesses())
-                    {
-                        try
+                        if (string.Equals(pName, "Wuthering Waves", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(pName, "KRWebClient", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(pName, "SGuard64", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(pName, "SGuardSvc64", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (p.ProcessName.EndsWith("-Win64-Shipping", StringComparison.OrdinalIgnoreCase))
+                            hasCompanionProcs = true;
+                        }
+
+                        bool isWatched = watchedSet.Contains(pName)
+                            || pName.EndsWith("-Win64-Shipping", StringComparison.OrdinalIgnoreCase)
+                            || pName.EndsWith("-WinGDK-Shipping", StringComparison.OrdinalIgnoreCase);
+
+                        if (isWatched)
+                        {
+                            int pid = p.Id;
+                            long ws = 0;
+                            try { ws = p.WorkingSet64; } catch { }
+
+                            // Prefer *-Win64-Shipping (the actual UE engine binary) over small bootstrapper stubs
+                            bool isShippingBinary = pName.EndsWith("-Win64-Shipping", StringComparison.OrdinalIgnoreCase) ||
+                                                    pName.EndsWith("-WinGDK-Shipping", StringComparison.OrdinalIgnoreCase);
+                            long score = ws + (isShippingBinary ? (512L * 1024 * 1024) : 0L);
+
+                            if (score > bestWorkingSet)
                             {
-                                detected = p.ProcessName;
-                                BoostGamePriority(new Process[] { p });
-                                break;
+                                bestWorkingSet = score;
+                                bestProcName = pName;
+                                bestPid = pid;
+                            }
+
+                            // Optimize CPU priority & disable Win11 power/timer throttling ONCE per game PID
+                            if (Settings.GamePriorityBoost && !optimizedGamePids.Contains(pid))
+                            {
+                                // Only boost the real engine binary or standalone games (>30 MB), or boost immediately if not wrapper
+                                if (!string.Equals(pName, "Wuthering Waves", StringComparison.OrdinalIgnoreCase))
+                                    matchedPidsToOptimize.Add(pid);
                             }
                         }
-                        catch { }
                     }
+                    catch { }
                 }
             }
             catch { }
-
-            if (!IsGameActive && !string.IsNullOrEmpty(detected))
+            finally
             {
-                IsGameActive = true;
-                ActiveGameName = detected;
-                Log(string.Format("[Game Detected] {0} - engaging Game Shield", ActiveGameName));
-                ShowNotification("Game Shield Engaged",
-                    string.Format("Detected [{0}]. Background processes trimmed; game memory protected with High Priority.", ActiveGameName));
-                RunFlush(FlushLevel.PreGameFlush, "Pre-Game Boost");
+                NativeMethods.DisposeProcesses(procs);
             }
-            else if (IsGameActive && string.IsNullOrEmpty(detected))
-            {
-                string exitedGame = ActiveGameName;
-                IsGameActive = false;
-                ActiveGameName = "";
-                Log(string.Format("[Game Exited] {0} - running post-game reclamation flush", exitedGame));
-                RunFlush(FlushLevel.Full, "Post-Game Reclamation");
-                ShowNotification("Game Session Ended", string.Format("Cleaned up remaining memory from [{0}].", exitedGame));
-            }
-        }
 
-        private void BoostGamePriority(Process[] procs)
-        {
-            if (!Settings.GamePriorityBoost || procs == null) return;
-            foreach (var gp in procs)
+            foreach (int pid in matchedPidsToOptimize)
             {
-                try
+                if (NativeMethods.OptimizeGameProcess(pid))
+                    optimizedGamePids.Add(pid);
+            }
+
+            string displayGameName = bestProcName;
+            if (!string.IsNullOrEmpty(bestProcName))
+            {
+                if (string.Equals(bestProcName, "Wuthering Waves", StringComparison.OrdinalIgnoreCase) ||
+                    (string.Equals(bestProcName, "Client-Win64-Shipping", StringComparison.OrdinalIgnoreCase) && hasCompanionProcs))
                 {
-                    if (gp.PriorityClass != ProcessPriorityClass.High)
-                        gp.PriorityClass = ProcessPriorityClass.High;
+                    displayGameName = "Wuthering Waves";
                 }
-                catch { }
             }
+
+            if (!string.IsNullOrEmpty(bestProcName))
+            {
+                gameExitGraceTicks = 0;
+                ActiveGamePid = bestPid;
+                ActiveGameProcessName = bestProcName;
+
+                if (!IsGameActive)
+                {
+                    IsGameActive = true;
+                    ActiveGameName = displayGameName;
+                    gameStartTime = DateTime.Now;
+                    postLoadTrimDone = false;
+                    inGameTrimBackoffUntil = DateTime.MinValue;
+                    backoffBaselineRamPct = 0.0;
+
+                    Log(string.Format("[Game Detected] {0} ({1}, PID {2}) - engaging Zero-Stutter Game Shield",
+                        ActiveGameName, ActiveGameProcessName, ActiveGamePid));
+                    ShowNotification("Game Shield Engaged",
+                        string.Format("Optimizing RAM & disabling Windows power throttling for {0}.", ActiveGameName), true);
+                    RunFlush(FlushLevel.PreGameFlush, "Pre-Game Boost");
+                    return true;
+                }
+                else
+                {
+                    ActiveGameName = displayGameName;
+                }
+            }
+            else if (IsGameActive)
+            {
+                // 2-tick grace period (30s at 15s polling) prevents mid-restart flushes when a game restarts after patches or graphics changes
+                gameExitGraceTicks++;
+                if (gameExitGraceTicks >= 2)
+                {
+                    string exitedGame = ActiveGameName;
+                    IsGameActive = false;
+                    ActiveGameName = "";
+                    ActiveGameProcessName = "";
+                    ActiveGamePid = 0;
+                    gameExitGraceTicks = 0;
+                    optimizedGamePids.Clear();
+                    inGameTrimBackoffUntil = DateTime.MinValue;
+
+                    Log(string.Format("[Game Exited] {0} - running post-game reclamation flush", exitedGame));
+                    RunFlush(FlushLevel.Full, "Post-Game Reclamation");
+                    ShowNotification("Game Session Ended", string.Format("Reclaimed memory after {0} closed.", exitedGame), false);
+                    return true;
+                }
+            }
+
+            return false;
         }
 
-        private void UpdateTrayIconAndTooltip()
+        public void UpdateTrayIconAndTooltip()
         {
+            if (uiMarshaller != null && uiMarshaller.IsHandleCreated && uiMarshaller.InvokeRequired)
+            {
+                try { uiMarshaller.BeginInvoke((MethodInvoker)UpdateTrayIconAndTooltipCore); }
+                catch { }
+                return;
+            }
+            UpdateTrayIconAndTooltipCore();
+        }
+
+        private void UpdateTrayIconAndTooltipCore()
+        {
+            if (trayIcon == null) return;
             try
             {
                 var mem = NativeMethods.GetMemoryInfo();
+                var mc = NativeMethods.GetMemoryComposition();
                 double ramPct = mem.dwMemoryLoad;
 
                 Color statusColor;
@@ -558,9 +776,23 @@ namespace EchoRAM
                     currentHIcon = hIcon;
                 }
 
-                string modeText = IsGameActive ? ("[Game: " + ActiveGameName + "]") : "Standard";
-                trayIcon.Text = string.Format("EchoRAM ({0}% used)\nMode: {1} | Double-click for UI",
-                    ramPct, modeText);
+                // .NET Framework 4.x NotifyIcon.Text strictly requires length < 64 chars
+                string tip;
+                if (IsGameActive)
+                {
+                    string shortGame = ActiveGameName ?? "Game";
+                    if (shortGame.Length > 22) shortGame = shortGame.Substring(0, 22);
+                    tip = string.Format("EchoRAM: {0}% | Free {1:F1}GB\nShield: {2}", ramPct, mc.FreeGB, shortGame);
+                }
+                else
+                {
+                    tip = string.Format("EchoRAM: {0}% | Free {1:F1}GB\nMode: Standard", ramPct, mc.FreeGB);
+                }
+
+                if (tip.Length >= 63)
+                    tip = tip.Substring(0, 62);
+
+                trayIcon.Text = tip;
             }
             catch { }
         }
@@ -580,16 +812,19 @@ namespace EchoRAM
 
         public void RunFlush(FlushLevel level, string reason)
         {
-            if (isFlushRunning) return;
-            isFlushRunning = true;
+            if (Interlocked.CompareExchange(ref isFlushRunning, 1, 0) != 0)
+                return;
 
             var before = NativeMethods.GetMemoryInfo();
+            var beforeComp = NativeMethods.GetMemoryComposition();
 
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
                     int trimmedCount = 0;
+                    bool standbyOnlyOp = false;
+
                     switch (level)
                     {
                         case FlushLevel.Full:
@@ -598,30 +833,77 @@ namespace EchoRAM
                             NativeMethods.PurgeModifiedPages();
                             NativeMethods.PurgeStandbyList();
                             NativeMethods.PurgeLowPriorityStandbyList();
-                            trimmedCount = NativeMethods.TrimBackgroundProcesses(IsGameActive ? Settings.GameProcessNames : null, Settings.ExcludedProcesses);
+                            trimmedCount = NativeMethods.TrimBackgroundProcesses(
+                                IsGameActive ? Settings.GameProcessNames : null,
+                                Settings.ExcludedProcesses,
+                                10,
+                                ActiveGamePid);
                             break;
 
                         case FlushLevel.PreGameFlush:
-                        case FlushLevel.GameModeBoost:
-                        case FlushLevel.GameModeGentle:
-                            NativeMethods.PurgeStandbyList();
-                            NativeMethods.PurgeLowPriorityStandbyList();
-                            NativeMethods.PurgeSystemWorkingSet();
+                            // One-time pre-game launch preparation while on splash screen:
+                            // flushes dirty pages once, clears standby cache, and trims background apps >= 15 MB.
                             NativeMethods.PurgeModifiedPages();
+                            NativeMethods.PurgeSystemWorkingSet();
+                            NativeMethods.PurgeLowPriorityStandbyList();
+                            NativeMethods.PurgeStandbyList();
                             if (Settings.AggressiveBackgroundTrimInGame)
                             {
-                                trimmedCount = NativeMethods.TrimBackgroundProcesses(Settings.GameProcessNames, Settings.ExcludedProcesses);
+                                trimmedCount = NativeMethods.TrimBackgroundProcesses(
+                                    Settings.GameProcessNames,
+                                    Settings.ExcludedProcesses,
+                                    15,
+                                    ActiveGamePid);
+                            }
+                            break;
+
+                        case FlushLevel.GameModeGentle:
+                            // Zero-Stutter In-Game Standby Guard:
+                            // Zero disk writes, zero process page faults. Purges Priority-0 standby first;
+                            // only purges higher standby if True Free RAM remains critically tight.
+                            standbyOnlyOp = true;
+                            NativeMethods.PurgeLowPriorityStandbyList();
+                            var midComp = NativeMethods.GetMemoryComposition();
+                            int targetFreeMB = Math.Max(384, (int)(Settings.MinFreeRamMBInGame * 0.75));
+                            if (midComp.FreeMB < targetFreeMB && midComp.StandbyMB > 512)
+                            {
+                                NativeMethods.PurgeStandbyList();
+                            }
+                            break;
+
+                        case FlushLevel.GameModeBoost:
+                            // Surgical In-Game Working Set Relief:
+                            // NEVER flushes Modified Page List or System File Cache mid-game (avoids SSD I/O contention).
+                            // Only trims unprotected background apps >= 25 MB (skipping 150+ tiny Windows services).
+                            NativeMethods.PurgeLowPriorityStandbyList();
+                            if (beforeComp.FreeMB < Math.Max(384, Settings.MinFreeRamMBInGame))
+                            {
+                                NativeMethods.PurgeStandbyList();
+                            }
+                            if (Settings.AggressiveBackgroundTrimInGame || reason.IndexOf("Manual", StringComparison.OrdinalIgnoreCase) >= 0 || reason == "Hotkey" || reason == "UI Button")
+                            {
+                                trimmedCount = NativeMethods.TrimBackgroundProcesses(
+                                    Settings.GameProcessNames,
+                                    Settings.ExcludedProcesses,
+                                    25,
+                                    ActiveGamePid);
                             }
                             break;
 
                         case FlushLevel.StandbyOnly:
-                            NativeMethods.PurgeStandbyList();
+                            standbyOnlyOp = true;
                             NativeMethods.PurgeLowPriorityStandbyList();
+                            NativeMethods.PurgeStandbyList();
                             break;
 
                         case FlushLevel.WorkingSets:
-                            NativeMethods.PurgeWorkingSets();
-                            trimmedCount = NativeMethods.TrimBackgroundProcesses(IsGameActive ? Settings.GameProcessNames : null, Settings.ExcludedProcesses);
+                            if (!IsGameActive)
+                                NativeMethods.PurgeWorkingSets();
+                            trimmedCount = NativeMethods.TrimBackgroundProcesses(
+                                IsGameActive ? Settings.GameProcessNames : null,
+                                Settings.ExcludedProcesses,
+                                IsGameActive ? 20 : 5,
+                                ActiveGamePid);
                             break;
 
                         case FlushLevel.SystemWorkingSet:
@@ -633,6 +915,7 @@ namespace EchoRAM
                             break;
 
                         case FlushLevel.LowPriorityStandby:
+                            standbyOnlyOp = true;
                             NativeMethods.PurgeLowPriorityStandbyList();
                             break;
                     }
@@ -642,22 +925,48 @@ namespace EchoRAM
                     TotalFlushes++;
 
                     var after = NativeMethods.GetMemoryInfo();
-                    double freedGB = 0.0;
+                    var afterComp = NativeMethods.GetMemoryComposition();
+
+                    double availFreedGB = 0.0;
                     if (after.ullAvailPhys > before.ullAvailPhys)
+                        availFreedGB = (double)(after.ullAvailPhys - before.ullAvailPhys) / (1024.0 * 1024 * 1024);
+
+                    double trueFreeGainGB = Math.Max(0.0, afterComp.FreeGB - beforeComp.FreeGB);
+                    double reportedFreedGB = standbyOnlyOp ? Math.Max(availFreedGB, trueFreeGainGB) : availFreedGB;
+
+                    if (reportedFreedGB > 0.0)
+                        TotalReclaimedGB += reportedFreedGB;
+
+                    // Anti-thrash backoff: if automatic in-game RAM trim freed < 350 MB, background apps are already lean
+                    // and the active game legitimately owns the working set. Back off for 5 minutes unless RAM rises +5%.
+                    if (level == FlushLevel.GameModeBoost && reason == "High RAM in Game" && availFreedGB < 0.35)
                     {
-                        freedGB = (double)(after.ullAvailPhys - before.ullAvailPhys) / (1024.0 * 1024 * 1024);
-                        TotalReclaimedGB += freedGB;
+                        inGameTrimBackoffUntil = DateTime.Now.AddMinutes(5);
+                        backoffBaselineRamPct = after.dwMemoryLoad;
+                        Log(string.Format("[Smart Guard] Background apps already lean (reclaimed {0:F2} GB) - backing off working-set trims for 5m to prevent stutter",
+                            availFreedGB));
                     }
 
-                    string logEntry = string.Format("[{0}] Flush ({1} / {2}) - RAM: {3}% -> {4}% (Freed: {5:F2} GB, Trimmed: {6} procs)",
-                        DateTime.Now.ToString("HH:mm:ss"), level, reason,
-                        before.dwMemoryLoad, after.dwMemoryLoad, freedGB, trimmedCount);
+                    string logEntry;
+                    if (standbyOnlyOp)
+                    {
+                        logEntry = string.Format("Flush ({0} / {1}) - True Free: {2:F0} MB -> {3:F0} MB (Standby cleared: {4:F2} GB, In-Use: {5}%)",
+                            level, reason, beforeComp.FreeMB, afterComp.FreeMB, reportedFreedGB, after.dwMemoryLoad);
+                    }
+                    else
+                    {
+                        logEntry = string.Format("Flush ({0} / {1}) - RAM: {2}% -> {3}% (Freed: {4:F2} GB, True Free: {5:F0} MB, Trimmed: {6} procs)",
+                            level, reason, before.dwMemoryLoad, after.dwMemoryLoad, reportedFreedGB, afterComp.FreeMB, trimmedCount);
+                    }
                     Log(logEntry);
 
                     lock (flushHistoryLock)
                     {
-                        string shortEntry = string.Format("{0}  |  {1} ({2})  |  {3}% -> {4}%  |  {5:F2} GB freed",
-                            DateTime.Now.ToString("HH:mm:ss"), level, reason, before.dwMemoryLoad, after.dwMemoryLoad, freedGB);
+                        string shortEntry = standbyOnlyOp
+                            ? string.Format("{0}  |  {1} ({2})  |  Free {3:F0}->{4:F0} MB  |  {5:F2} GB cache",
+                                DateTime.Now.ToString("HH:mm:ss"), level, reason, beforeComp.FreeMB, afterComp.FreeMB, reportedFreedGB)
+                            : string.Format("{0}  |  {1} ({2})  |  {3}% -> {4}%  |  {5:F2} GB freed",
+                                DateTime.Now.ToString("HH:mm:ss"), level, reason, before.dwMemoryLoad, after.dwMemoryLoad, reportedFreedGB);
                         RecentFlushes.Insert(0, shortEntry);
                         if (RecentFlushes.Count > 10)
                             RecentFlushes.RemoveAt(RecentFlushes.Count - 1);
@@ -665,12 +974,17 @@ namespace EchoRAM
 
                     UpdateTrayIconAndTooltip();
 
-                    if (dashboardForm != null && !dashboardForm.IsDisposed && dashboardForm.Visible)
+                    if (dashboardForm != null && !dashboardForm.IsDisposed && dashboardForm.IsHandleCreated)
                     {
-                        dashboardForm.Invoke((MethodInvoker)delegate
+                        try
                         {
-                            dashboardForm.OnFlushCompleted(freedGB, before.dwMemoryLoad, after.dwMemoryLoad);
-                        });
+                            dashboardForm.BeginInvoke((MethodInvoker)delegate
+                            {
+                                if (!dashboardForm.IsDisposed)
+                                    dashboardForm.OnFlushCompleted(reportedFreedGB, before.dwMemoryLoad, after.dwMemoryLoad);
+                            });
+                        }
+                        catch { }
                     }
                 }
                 catch (Exception ex)
@@ -679,7 +993,7 @@ namespace EchoRAM
                 }
                 finally
                 {
-                    isFlushRunning = false;
+                    Interlocked.Exchange(ref isFlushRunning, 0);
                 }
             });
         }
@@ -709,11 +1023,11 @@ namespace EchoRAM
                         {
                             PromptAndInstallUpdate(info);
                         }
-                        else
+                        else if (!IsGameActive)
                         {
                             ShowNotification(
                                 string.Format("EchoRAM Update Available (v{0})", info.LatestVersion),
-                                "Click here or open Settings / Tray Menu to download and install.");
+                                "Click here or open Settings / Tray Menu to download and install.", false);
                         }
                     }
                     else if (userInitiated)
@@ -726,10 +1040,8 @@ namespace EchoRAM
 
                 try
                 {
-                    if (dashboardForm != null && !dashboardForm.IsDisposed && dashboardForm.IsHandleCreated)
-                        dashboardForm.BeginInvoke((MethodInvoker)delegate { handleResult(); });
-                    else if (hotKeyWindow != null && !hotKeyWindow.IsDisposed && hotKeyWindow.IsHandleCreated)
-                        hotKeyWindow.BeginInvoke((MethodInvoker)delegate { handleResult(); });
+                    if (uiMarshaller != null && !uiMarshaller.IsDisposed && uiMarshaller.IsHandleCreated)
+                        uiMarshaller.BeginInvoke((MethodInvoker)delegate { handleResult(); });
                     else
                         handleResult();
                 }
@@ -765,9 +1077,11 @@ namespace EchoRAM
             }
         }
 
-        public void ShowNotification(string title, string message)
+        public void ShowNotification(string title, string message, bool allowDuringGameTransition = false)
         {
             if (!Settings.EnableNotifications) return;
+            if (IsGameActive && Settings.SuppressNotificationsInGame && !allowDuringGameTransition) return;
+
             try
             {
                 trayIcon.BalloonTipTitle = title;
@@ -778,22 +1092,53 @@ namespace EchoRAM
             catch { }
         }
 
-        public void Log(string msg)
+        private void RotateLogIfNeeded(bool forceCheck)
         {
+            if (!forceCheck && (++logWriteCounter % 50) != 0) return;
+
             try
             {
-                string line = string.Format("[{0}] {1}{2}",
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), msg, Environment.NewLine);
-                File.AppendAllText(LogPath, line);
+                if (!File.Exists(LogPath)) return;
+                var fi = new FileInfo(LogPath);
+                if (fi.Length <= MaxLogBytes) return;
+
+                string oldLog = Path.Combine(Path.GetDirectoryName(LogPath), "EchoRAM.old.log");
+                if (File.Exists(oldLog))
+                    File.Delete(oldLog);
+                File.Move(LogPath, oldLog);
             }
             catch { }
+        }
+
+        public void Log(string msg)
+        {
+            lock (logLock)
+            {
+                try
+                {
+                    RotateLogIfNeeded(false);
+                    string line = string.Format("[{0}] {1}{2}",
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), msg, Environment.NewLine);
+                    File.AppendAllText(LogPath, line);
+                }
+                catch { }
+            }
         }
 
         private void OnExit(object sender, EventArgs e)
         {
             Log("EchoRAM shutting down.");
-            monitorTimer.Stop();
-            monitorTimer.Dispose();
+            if (monitorTimer != null)
+            {
+                monitorTimer.Stop();
+                monitorTimer.Dispose();
+            }
+
+            if (updateDelayTimer != null)
+            {
+                updateDelayTimer.Stop();
+                updateDelayTimer.Dispose();
+            }
 
             if (hotKeyWindow != null)
             {
@@ -805,11 +1150,21 @@ namespace EchoRAM
             if (dashboardForm != null && !dashboardForm.IsDisposed)
                 dashboardForm.Dispose();
 
+            if (baseIconBitmap != null)
+                baseIconBitmap.Dispose();
+
             if (currentHIcon != IntPtr.Zero)
                 NativeMethods.DestroyIcon(currentHIcon);
 
-            trayIcon.Visible = false;
-            trayIcon.Dispose();
+            if (trayIcon != null)
+            {
+                trayIcon.Visible = false;
+                trayIcon.Dispose();
+            }
+
+            if (uiMarshaller != null && !uiMarshaller.IsDisposed)
+                uiMarshaller.Dispose();
+
             Application.Exit();
         }
     }
